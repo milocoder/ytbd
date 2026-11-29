@@ -7,6 +7,7 @@ import {
   type SyncAccountOptions,
   type SyncAccountResult,
 } from './actual.js';
+import { startNightlyBackupScheduler } from './backup.js';
 import { BudgetService, NotFoundError, ValidationError } from './budgetService.js';
 import { assertActualConfig, getConfig, type AppConfig } from './config.js';
 import { openDatabase } from './db.js';
@@ -51,6 +52,7 @@ export function createApp({
       cachedActualCategoryCount: service.getCachedActualCategoryCount(),
       accountName: account.name,
       accountBalance: account.balance,
+      accounts: service.getAccountsSummary(),
       lastSyncedAt: account.last_synced_at,
       hasActualConfig: Boolean(
         config.actualServerUrl &&
@@ -155,34 +157,10 @@ export function createApp({
     res.json({ transaction });
   });
 
-  app.post('/api/periods/:id/import-categories', async (req, res) => {
+  app.post('/api/periods/:id/copy-previous-budget', (req, res) => {
     const periodId = parseIntId(req.params.id, 'period id');
-    service.getPeriod(periodId);
-
-    if (service.getCachedActualCategoryCount() === 0) {
-      assertActualConfig(config, { requireAccountId: true });
-      const dateRange = service.getSyncDateRange();
-      const syncResult = await syncRunner(config, {
-        startDate: dateRange.startDate,
-        endDate: dateRange.endDate,
-        runBankSync: false,
-      });
-      const imported = service.importFromActual(syncResult.categories, syncResult.transactions);
-      const extra = service.importActualCategoriesIntoPeriod(periodId);
-      res.json({
-        envelopesCreatedCount: imported.envelopesCreatedCount + extra.envelopesCreatedCount,
-        autoCategorizedCount: imported.autoCategorizedCount + extra.autoCategorizedCount,
-        importedTransactionsCount: imported.importedCount,
-      });
-      return;
-    }
-
-    const result = service.importActualCategoriesIntoPeriod(periodId);
-    res.json({
-      envelopesCreatedCount: result.envelopesCreatedCount,
-      autoCategorizedCount: result.autoCategorizedCount,
-      importedTransactionsCount: 0,
-    });
+    const result = service.copyPreviousPeriodBudget(periodId);
+    res.json(result);
   });
 
   app.post('/api/sync', async (_req, res) => {
@@ -195,7 +173,11 @@ export function createApp({
       runBankSync: true,
     });
 
-    const imported = service.importFromActual(syncResult.categories, syncResult.transactions);
+    const imported = service.importFromActual(
+      syncResult.categories,
+      syncResult.transactions,
+      syncResult.syncedAccounts,
+    );
     const syncedAt = new Date().toISOString();
     if (syncResult.account?.name) {
       service.setMeta('account_name', syncResult.account.name);
@@ -209,7 +191,10 @@ export function createApp({
       categoriesCachedCount: imported.categoriesCachedCount,
       envelopesCreatedCount: imported.envelopesCreatedCount,
       autoCategorizedCount: imported.autoCategorizedCount,
-      accountName: syncResult.account?.name ?? null,
+      accountName:
+        syncResult.syncedAccounts.length > 1
+          ? `${syncResult.syncedAccounts.length} accounts`
+          : (syncResult.account?.name ?? null),
       bankSyncError: syncResult.bankSyncError,
       dateRange,
       syncedAt,
@@ -256,6 +241,12 @@ function startServer() {
   const db = openDatabase(config.dbPath);
   const app = createApp({ config, db });
 
+  const backupScheduler = startNightlyBackupScheduler(db, {
+    backupDir: config.backupDir,
+    backupTime: config.backupTime,
+    retentionDays: config.backupRetentionDays,
+  });
+
   const server = app.listen(config.port, () => {
     console.log(`Envelope Budget app listening on http://localhost:${config.port}`);
     console.log(`Database: ${config.dbPath}`);
@@ -266,6 +257,7 @@ function startServer() {
       console.error(
         `Port ${config.port} is already in use. Set a different PORT in .env (for example, PORT=3000 — different from Actual Budget's port).`,
       );
+      backupScheduler.stop();
       db.close();
       process.exit(1);
     }
@@ -274,6 +266,7 @@ function startServer() {
 
   const shutdown = () => {
     console.log('\nShutting down...');
+    backupScheduler.stop();
     server.close(() => {
       db.close();
       process.exit(0);

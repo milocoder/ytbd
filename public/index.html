@@ -86,18 +86,14 @@
         <div class="sidebar-divider"></div>
 
         <div class="sidebar-accounts">
-          <a href="#account" class="acct-item acct-item-all" data-nav="account">
+          <a href="#account" class="acct-item acct-item-all" data-nav="account" data-account-id="all">
             <span class="acct-name">All accounts</span>
             <span class="acct-balance num" id="sb-all-balance">0.00</span>
           </a>
           <div class="acct-section-label">
             <span>On budget</span>
           </div>
-          <a href="#account" class="acct-item" data-nav="account">
-            <span class="acct-dot"></span>
-            <span class="acct-name" id="sb-account-name">Bank account</span>
-            <span class="acct-balance num" id="sb-account-balance">0.00</span>
-          </a>
+          <div id="sb-account-list"></div>
           <a href="#uncategorized" class="acct-item acct-item-uncat" data-nav="uncategorized" id="sb-uncat-item" hidden>
             <span class="acct-name">Uncategorized</span>
             <span class="acct-count num" id="sb-uncat-count">0</span>
@@ -167,11 +163,8 @@
                   <button type="button" class="link-btn" id="edit-period-btn">
                     <svg><use href="#i-pencil" /></svg> Edit dates
                   </button>
-                  <button type="button" class="link-btn" id="new-period-btn">
-                    <svg><use href="#i-plus" /></svg> Custom period
-                  </button>
-                  <button type="button" class="link-btn" id="import-categories-btn" title="Import missing categories from Actual and auto-categorize">
-                    <svg><use href="#i-refresh" /></svg> Import categories
+                  <button type="button" class="link-btn" id="copy-prev-budget-btn" title="Copy last period's budgeted amounts into this period">
+                    <svg><use href="#i-plus" /></svg> Copy last month
                   </button>
                 </div>
                 <button type="button" class="uncat-notice" id="uncat-notice" hidden>
@@ -208,17 +201,21 @@
                   <div class="month-title" id="month-title">Period</div>
                   <div class="budget-summary">
                     <div class="summary-lines">
+                      <div class="summary-line" id="row-from-last" hidden>
+                        <span class="summary-amount num" id="summary-from-last"></span>
+                        <span class="summary-label">From last month</span>
+                      </div>
                       <div class="summary-line">
-                        <button type="button" class="summary-amount num editable-amount" id="available-funds" title="Click to edit available funds"></button>
-                        <span class="summary-label">Available funds</span>
+                        <button type="button" class="summary-amount num editable-amount" id="available-funds" title="Income this period (click to set planned manual income)"></button>
+                        <span class="summary-label" id="summary-income-label">Income</span>
+                      </div>
+                      <div class="summary-line" id="row-overspent-last" hidden>
+                        <span class="summary-amount num summary-neg" id="summary-overspent-last"></span>
+                        <span class="summary-label">Overspent last month</span>
                       </div>
                       <div class="summary-line">
                         <span class="summary-amount num" id="summary-budgeted"></span>
                         <span class="summary-label">Budgeted</span>
-                      </div>
-                      <div class="summary-line">
-                        <span class="summary-amount num" id="summary-spent"></span>
-                        <span class="summary-label">Spent</span>
                       </div>
                       <button type="button" class="link-btn small" id="use-inflows-btn" hidden></button>
                     </div>
@@ -254,7 +251,7 @@
                       <div class="bt-head-label">Budgeted</div>
                       <div class="bt-head-total num" id="total-budgeted">0.00</div>
                     </th>
-                    <th class="bt-head-amt">
+                    <th class="bt-head-amt bt-col-spent">
                       <div class="bt-head-label">Spent</div>
                       <div class="bt-head-total num" id="total-spent">0.00</div>
                     </th>
@@ -267,8 +264,7 @@
                 <tbody id="budget-tbody"></tbody>
               </table>
               <div id="budget-empty" class="table-empty" hidden>
-                No categories yet. Click <strong>Import categories</strong> or <strong>Sync Bank</strong> to load
-                your Actual Budget categories.
+                No categories yet. Click <strong>+ Category</strong> above to add one.
               </div>
             </div>
           </section>

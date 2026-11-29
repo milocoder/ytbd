@@ -5,6 +5,9 @@ export interface AppConfig {
   port: number;
   currency: string;
   dbPath: string;
+  backupDir: string;
+  backupTime: string; // HH:MM (24-hour local time)
+  backupRetentionDays: number;
   actualCacheDir: string;
   actualServerUrl: string;
   actualPassword: string;
@@ -17,10 +20,19 @@ export function getConfig(): AppConfig {
   const port = Number(process.env.PORT ?? 3000);
   const rawCurrency = (process.env.CURRENCY ?? 'EUR').trim().toUpperCase();
   const currency = /^[A-Z]{3}$/.test(rawCurrency) ? rawCurrency : 'EUR';
+  const rawBackupTime = (process.env.BACKUP_TIME ?? '03:00').trim();
+  const backupTime = /^([01]\d|2[0-3]):[0-5]\d$/.test(rawBackupTime) ? rawBackupTime : '03:00';
+  const rawRetention = Number(process.env.BACKUP_RETENTION_DAYS ?? 56);
+  const backupRetentionDays =
+    Number.isInteger(rawRetention) && rawRetention > 0 ? rawRetention : 56;
+
   return {
     port: Number.isFinite(port) ? port : 3000,
     currency,
     dbPath: path.resolve(process.env.DB_PATH ?? './budget.db'),
+    backupDir: path.resolve(process.env.BACKUP_DIR ?? './backups'),
+    backupTime,
+    backupRetentionDays,
     actualCacheDir: path.resolve(process.env.ACTUAL_CACHE_DIR ?? './actual-cache'),
     actualServerUrl: (process.env.ACTUAL_SERVER_URL ?? '').trim(),
     actualPassword: process.env.ACTUAL_PASSWORD ?? '',

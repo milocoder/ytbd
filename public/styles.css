@@ -1074,6 +1074,32 @@ svg {
   color: var(--page-text-subdued);
 }
 
+.summary-neg {
+  color: var(--red);
+}
+
+.bt-group-income td {
+  border-top: 2px solid var(--table-border-strong);
+}
+
+.bt-income-received-head {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--table-header-text);
+  text-align: right;
+}
+
+.acct-badge {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 1px 5px;
+  border-radius: 3px;
+  font-size: 10.5px;
+  background: var(--table-group-bg);
+  color: var(--page-text-subdued);
+  vertical-align: middle;
+}
+
 .summary-lines .link-btn {
   margin-top: 4px;
   align-self: flex-start;
@@ -1142,12 +1168,16 @@ svg {
   width: var(--cat-col);
 }
 
+.budget-table col.col-amt {
+  width: calc((100% - var(--cat-col)) / 3);
+}
+
 .budget-table thead th {
   background: var(--table-header-bg);
   border-bottom: 1px solid var(--table-border-strong);
   padding: 8px 12px;
   font-weight: 500;
-  text-align: right;
+  text-align: center;
   color: var(--table-header-text);
 }
 
@@ -1253,7 +1283,7 @@ svg {
 }
 
 .bt-amount {
-  text-align: right;
+  text-align: center;
 }
 
 .bt-group .bt-amount {
@@ -1338,7 +1368,16 @@ svg {
   font-variant-numeric: tabular-nums;
 }
 
+.budget-table th.bt-col-spent,
+.budget-table td.bt-col-spent {
+  text-align: center;
+}
+
 .bt-spent-link {
+  display: inline-flex;
+  align-items: baseline;
+  justify-content: center;
+  gap: 6px;
   border: none;
   background: transparent;
   color: inherit;
@@ -1354,10 +1393,55 @@ svg {
   text-decoration: underline;
 }
 
+.bt-spent-link.has-flows {
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
+  align-items: baseline;
+  column-gap: 6px;
+  width: 100%;
+  margin: -2px 0;
+  padding: 2px 0;
+}
+
+.bt-spent-link.has-flows:hover {
+  text-decoration: none;
+}
+
+.bt-spent-link.has-flows:hover .spent-net {
+  text-decoration: underline;
+}
+
+.spent-flow {
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--page-text-light);
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.spent-flow-in {
+  text-align: right;
+}
+
+.spent-net {
+  text-align: center;
+}
+
+.spent-flow-out {
+  text-align: left;
+}
+
+.bt-spent-link:hover .spent-flow {
+  color: var(--page-text-subdued);
+}
+
+.bt-budget-cell .bt-budget-input {
+  text-align: center;
+}
+
 .bal {
   display: inline-block;
   padding: 1px 7px;
-  margin-right: -7px;
   border-radius: 10px;
   font-weight: 500;
 }
@@ -1747,13 +1831,40 @@ svg {
 }
 
 .cp-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
   padding: 5px 10px 5px 22px;
   font-size: 13px;
   color: var(--page-text);
   cursor: pointer;
-  white-space: nowrap;
+}
+
+.cp-item-name {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cp-item-bal {
+  flex-shrink: 0;
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.cp-item-bal.positive {
+  color: var(--green);
+}
+
+.cp-item-bal.negative {
+  color: var(--red);
+}
+
+.cp-item-bal.zero {
+  color: var(--zero);
 }
 
 .cp-item.cp-special {
@@ -1764,6 +1875,10 @@ svg {
 
 .cp-item.highlighted {
   background: var(--menu-hover);
+  color: var(--menu-hover-text);
+}
+
+.cp-item.highlighted .cp-item-bal {
   color: var(--menu-hover-text);
 }
 

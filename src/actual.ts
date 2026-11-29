@@ -13,6 +13,7 @@ export interface ActualCategorySummary {
   id: string;
   name: string;
   groupName: string;
+  isIncome: boolean;
   budgeted: number; // integer cents
   sortOrder: number;
 }
@@ -20,6 +21,8 @@ export interface ActualCategorySummary {
 export interface ActualTransactionRecord {
   id: string;
   imported_id: string | null;
+  account_id: string | null;
+  account_name: string | null;
   date: string;
   payee: string;
   notes: string;
@@ -137,6 +140,7 @@ function normalizeTransactions(
   rawTransactions: RawActualTransaction[],
   payeeMap: Map<string, string>,
   categoryNameMap: Map<string, string>,
+  account: ActualAccountSummary,
 ): ActualTransactionRecord[] {
   const results: ActualTransactionRecord[] = [];
 
@@ -158,6 +162,8 @@ function normalizeTransactions(
         results.push({
           id: sub.id,
           imported_id: sub.imported_id ?? null,
+          account_id: account.id,
+          account_name: account.name,
           date: sub.date ?? tx.date,
           payee,
           notes: sub.notes ?? tx.notes ?? '',
@@ -177,6 +183,8 @@ function normalizeTransactions(
     results.push({
       id: tx.id,
       imported_id: tx.imported_id ?? null,
+      account_id: account.id,
+      account_name: account.name,
       date: tx.date,
       payee,
       notes: tx.notes ?? '',
@@ -196,6 +204,7 @@ export interface SyncAccountOptions {
 
 export interface SyncAccountResult {
   accounts: ActualAccountSummary[];
+  syncedAccounts: ActualAccountSummary[];
   account: ActualAccountSummary | null;
   bankSyncAttempted: boolean;
   bankSyncError: string | null;
@@ -208,7 +217,8 @@ async function fetchCategoriesAndBudget(): Promise<{
   categoryNameMap: Map<string, string>;
 }> {
   const categoryNameMap = new Map<string, string>();
-  const categories: ActualCategorySummary[] = [];
+  const expenseCategories: ActualCategorySummary[] = [];
+  const incomeCategories: ActualCategorySummary[] = [];
 
   const budgetedByCatId = new Map<string, number>();
   try {
@@ -233,44 +243,88 @@ async function fetchCategoriesAndBudget(): Promise<{
     const sortedGroups = [...rawGroups].sort((a, b) => (a.sort_order ?? 0) - (b.sort_order ?? 0));
 
     for (const group of sortedGroups) {
-      if (group.tombstone || group.is_income) continue;
+      if (group.tombstone) continue;
       const groupCats = [...(group.categories ?? [])].sort(
         (a, b) => (a.sort_order ?? 0) - (b.sort_order ?? 0),
       );
 
       for (const cat of groupCats) {
-        if (cat.tombstone || cat.is_income) continue;
+        if (cat.tombstone) continue;
+        const isIncome = Boolean(group.is_income || cat.is_income);
         categoryNameMap.set(cat.id, cat.name);
+
         if (!group.hidden && !cat.hidden) {
-          categories.push({
+          const item: ActualCategorySummary = {
             id: cat.id,
             name: cat.name,
-            groupName: group.name,
-            budgeted: budgetedByCatId.get(cat.id) ?? 0,
+            groupName: group.name || (isIncome ? 'Income' : ''),
+            isIncome,
+            budgeted: isIncome ? 0 : (budgetedByCatId.get(cat.id) ?? 0),
             sortOrder: sortIdx++,
-          });
+          };
+          if (isIncome) incomeCategories.push(item);
+          else expenseCategories.push(item);
         }
       }
     }
   } catch {
-    // Fallback to flat getCategories()
     const rawCats = (await api.getCategories()) as RawActualCategory[];
     for (const cat of rawCats) {
-      if (cat.tombstone || cat.is_income) continue;
+      if (cat.tombstone) continue;
+      const isIncome = Boolean(cat.is_income);
       categoryNameMap.set(cat.id, cat.name);
       if (!cat.hidden) {
-        categories.push({
+        const item: ActualCategorySummary = {
           id: cat.id,
           name: cat.name,
-          groupName: '',
-          budgeted: budgetedByCatId.get(cat.id) ?? 0,
+          groupName: isIncome ? 'Income' : '',
+          isIncome,
+          budgeted: isIncome ? 0 : (budgetedByCatId.get(cat.id) ?? 0),
           sortOrder: sortIdx++,
-        });
+        };
+        if (isIncome) incomeCategories.push(item);
+        else expenseCategories.push(item);
       }
     }
   }
 
+  // Place expense categories first, then income categories at the bottom (matching Actual Budget)
+  const categories = [...expenseCategories, ...incomeCategories].map((c, idx) => ({
+    ...c,
+    sortOrder: idx,
+  }));
+
   return { categories, categoryNameMap };
+}
+
+function resolveTargetAccounts(
+  allAccounts: ActualAccountSummary[],
+  configuredId: string,
+): ActualAccountSummary[] {
+  const trimmed = configuredId.trim();
+  if (!trimmed) return [];
+
+  if (trimmed.toLowerCase() === 'all') {
+    return allAccounts.filter((a) => !a.offbudget && !a.closed);
+  }
+
+  const ids = trimmed
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  const selected: ActualAccountSummary[] = [];
+  for (const id of ids) {
+    const found = allAccounts.find((a) => a.id === id);
+    if (!found) {
+      throw new Error(
+        `ACTUAL_ACCOUNT_ID "${id}" was not found in this budget. Available account IDs:\n` +
+          allAccounts.map((a) => `  - ${a.name}: ${a.id}`).join('\n'),
+      );
+    }
+    selected.push(found);
+  }
+  return selected;
 }
 
 export async function syncAndFetchAccountTransactions(
@@ -290,9 +344,11 @@ export async function syncAndFetchAccountTransactions(
         closed: Boolean(acc.closed),
       }));
 
-      if (!config.actualAccountId) {
+      const targetAccounts = resolveTargetAccounts(accounts, config.actualAccountId);
+      if (targetAccounts.length === 0) {
         return {
           accounts,
+          syncedAccounts: [],
           account: null,
           bankSyncAttempted: false,
           bankSyncError: null,
@@ -301,46 +357,47 @@ export async function syncAndFetchAccountTransactions(
         };
       }
 
-      const targetAccount = accounts.find((acc) => acc.id === config.actualAccountId) ?? null;
-      if (!targetAccount) {
-        throw new Error(
-          `ACTUAL_ACCOUNT_ID "${config.actualAccountId}" was not found in this budget. Available account IDs:\n` +
-            accounts.map((a) => `  - ${a.name}: ${a.id}`).join('\n'),
-        );
-      }
-
       let bankSyncAttempted = false;
-      let bankSyncError: string | null = null;
+      const syncErrors: string[] = [];
 
       if (shouldRunBankSync) {
         bankSyncAttempted = true;
-        try {
-          await api.runBankSync({ accountId: targetAccount.id });
-        } catch (err) {
-          bankSyncError = err instanceof Error ? err.message : String(err);
+        for (const acc of targetAccounts) {
+          try {
+            await api.runBankSync({ accountId: acc.id });
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            syncErrors.push(`${acc.name}: ${msg}`);
+          }
         }
       }
 
-      const [rawPayees, { categories, categoryNameMap }, rawTransactions] = await Promise.all([
+      const [rawPayees, { categories, categoryNameMap }] = await Promise.all([
         api.getPayees() as Promise<RawActualPayee[]>,
         fetchCategoriesAndBudget(),
-        api.getTransactions(
-          targetAccount.id,
+      ]);
+      const payeeMap = new Map<string, string>(rawPayees.map((p) => [p.id, p.name]));
+
+      const allTransactions: ActualTransactionRecord[] = [];
+      for (const acc of targetAccounts) {
+        const rawTransactions = (await api.getTransactions(
+          acc.id,
           options.startDate,
           options.endDate,
-        ) as Promise<RawActualTransaction[]>,
-      ]);
-
-      const payeeMap = new Map<string, string>(rawPayees.map((p) => [p.id, p.name]));
-      const transactions = normalizeTransactions(rawTransactions, payeeMap, categoryNameMap);
+        )) as RawActualTransaction[];
+        allTransactions.push(
+          ...normalizeTransactions(rawTransactions, payeeMap, categoryNameMap, acc),
+        );
+      }
 
       return {
         accounts,
-        account: targetAccount,
+        syncedAccounts: targetAccounts,
+        account: targetAccounts[0] ?? null,
         bankSyncAttempted,
-        bankSyncError,
+        bankSyncError: syncErrors.length > 0 ? syncErrors.join('; ') : null,
         categories,
-        transactions,
+        transactions: allTransactions,
       };
     },
     { requireAccountId: false },

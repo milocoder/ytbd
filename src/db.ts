@@ -1,5 +1,8 @@
 import Database from 'better-sqlite3';
 
+// Increment whenever adding schema migrations; keep openDatabase() backward-compatible with all prior versions.
+export const SCHEMA_VERSION = 1;
+
 export interface Period {
   id: number;
   name: string;
@@ -13,8 +16,10 @@ export interface Envelope {
   id: number;
   period_id: number;
   name: string;
+  category_key: string;
   group_name: string;
   sort_order: number;
+  is_income: number; // 0 = expense envelope, 1 = income category
   assigned_amount: number; // integer cents
 }
 
@@ -23,6 +28,8 @@ export interface Transaction {
   imported_id: string | null;
   period_id: number | null;
   envelope_id: number | null;
+  account_id: string | null;
+  account_name: string | null;
   date: string; // ISO YYYY-MM-DD
   payee: string;
   notes: string;
@@ -30,10 +37,19 @@ export interface Transaction {
   actual_category: string | null;
 }
 
+export interface AccountRecord {
+  id: string;
+  name: string;
+  offbudget: number;
+  closed: number;
+  sort_order: number;
+}
+
 export interface CachedActualCategory {
   id: string;
   name: string;
   group_name: string;
+  is_income: number;
   default_assigned: number;
   sort_order: number;
 }
@@ -58,8 +74,10 @@ export function openDatabase(dbPath: string): Database.Database {
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       period_id INTEGER NOT NULL,
       name TEXT NOT NULL,
+      category_key TEXT NOT NULL DEFAULT '',
       group_name TEXT NOT NULL DEFAULT '',
       sort_order INTEGER NOT NULL DEFAULT 0,
+      is_income INTEGER NOT NULL DEFAULT 0,
       assigned_amount INTEGER NOT NULL DEFAULT 0,
       FOREIGN KEY (period_id) REFERENCES periods(id) ON DELETE CASCADE
     );
@@ -69,6 +87,8 @@ export function openDatabase(dbPath: string): Database.Database {
       imported_id TEXT UNIQUE,
       period_id INTEGER,
       envelope_id INTEGER,
+      account_id TEXT,
+      account_name TEXT,
       date TEXT NOT NULL,
       payee TEXT NOT NULL DEFAULT '',
       notes TEXT NOT NULL DEFAULT '',
@@ -78,10 +98,19 @@ export function openDatabase(dbPath: string): Database.Database {
       FOREIGN KEY (envelope_id) REFERENCES envelopes(id) ON DELETE SET NULL
     );
 
+    CREATE TABLE IF NOT EXISTS accounts (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      offbudget INTEGER NOT NULL DEFAULT 0,
+      closed INTEGER NOT NULL DEFAULT 0,
+      sort_order INTEGER NOT NULL DEFAULT 0
+    );
+
     CREATE TABLE IF NOT EXISTS actual_categories (
       id TEXT PRIMARY KEY,
       name TEXT NOT NULL,
       group_name TEXT NOT NULL DEFAULT '',
+      is_income INTEGER NOT NULL DEFAULT 0,
       default_assigned INTEGER NOT NULL DEFAULT 0,
       sort_order INTEGER NOT NULL DEFAULT 0
     );
@@ -108,6 +137,12 @@ export function openDatabase(dbPath: string): Database.Database {
   if (!txColumns.some((c) => c.name === 'actual_category')) {
     db.exec('ALTER TABLE transactions ADD COLUMN actual_category TEXT');
   }
+  if (!txColumns.some((c) => c.name === 'account_id')) {
+    db.exec('ALTER TABLE transactions ADD COLUMN account_id TEXT');
+  }
+  if (!txColumns.some((c) => c.name === 'account_name')) {
+    db.exec('ALTER TABLE transactions ADD COLUMN account_name TEXT');
+  }
 
   const envColumns = db.pragma('table_info(envelopes)') as Array<{ name: string }>;
   if (!envColumns.some((c) => c.name === 'group_name')) {
@@ -115,6 +150,18 @@ export function openDatabase(dbPath: string): Database.Database {
   }
   if (!envColumns.some((c) => c.name === 'sort_order')) {
     db.exec('ALTER TABLE envelopes ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0');
+  }
+  if (!envColumns.some((c) => c.name === 'is_income')) {
+    db.exec('ALTER TABLE envelopes ADD COLUMN is_income INTEGER NOT NULL DEFAULT 0');
+  }
+  if (!envColumns.some((c) => c.name === 'category_key')) {
+    db.exec("ALTER TABLE envelopes ADD COLUMN category_key TEXT NOT NULL DEFAULT ''");
+  }
+  db.exec("UPDATE envelopes SET category_key = LOWER(TRIM(name)) WHERE category_key = ''");
+
+  const actualCatColumns = db.pragma('table_info(actual_categories)') as Array<{ name: string }>;
+  if (!actualCatColumns.some((c) => c.name === 'is_income')) {
+    db.exec('ALTER TABLE actual_categories ADD COLUMN is_income INTEGER NOT NULL DEFAULT 0');
   }
 
   // Backfill group_name and sort_order from cached actual_categories for existing envelopes
@@ -141,6 +188,12 @@ export function openDatabase(dbPath: string): Database.Database {
           AND ac.group_name <> ''
       );
   `);
+
+  // Stamp schema version so backup files are always self-describing for future imports
+  db.pragma(`user_version = ${SCHEMA_VERSION}`);
+  db.prepare(
+    "INSERT INTO app_meta (key, value) VALUES ('schema_version', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+  ).run(String(SCHEMA_VERSION));
 
   return db;
 }

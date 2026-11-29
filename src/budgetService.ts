@@ -1,19 +1,38 @@
 import type Database from 'better-sqlite3';
-import type { ActualCategorySummary, ActualTransactionRecord } from './actual.js';
-import type { CachedActualCategory, Envelope, Period, Transaction } from './db.js';
+import type {
+  ActualAccountSummary,
+  ActualCategorySummary,
+  ActualTransactionRecord,
+} from './actual.js';
+import type {
+  AccountRecord,
+  CachedActualCategory,
+  Envelope,
+  Period,
+  Transaction,
+} from './db.js';
 
 export interface EnvelopeWithStats extends Envelope {
-  spent_amount: number; // integer cents (positive = net spent, negative = net refund)
-  remaining_amount: number; // integer cents (assigned_amount - spent_amount)
+  carryover_in: number; // integer cents rolled over from prior period
+  spent_amount: number; // integer cents (expense: positive = net spent; income: 0)
+  outflow_amount: number; // integer cents (sum of negative tx magnitudes)
+  inflow_amount: number; // integer cents (sum of positive tx amounts)
+  received_amount: number; // integer cents (income: positive = net received; expense: 0)
+  remaining_amount: number; // integer cents (expense: carryover_in + assigned - spent; income: received)
   transaction_count: number;
 }
 
 export interface PeriodSummary {
-  allocated_income: number; // cents
-  total_assigned: number; // cents
-  unallocated_income: number; // cents (allocated_income - total_assigned)
-  total_spent: number; // cents (sum of categorized net spending)
-  total_remaining: number; // cents (total_assigned - total_spent)
+  from_last_month: number; // cents (previous period's to_budget)
+  categorized_income: number; // cents (transactions in is_income=1 categories)
+  manual_income: number; // cents (period.allocated_income override/plan)
+  allocated_income: number; // cents (categorized_income + manual_income)
+  overspent_last_month: number; // cents (<= 0, negative balances from prior period)
+  available_funds: number; // cents (from_last_month + allocated_income + overspent_last_month)
+  total_assigned: number; // cents (sum of expense envelopes' assigned_amount)
+  unallocated_income: number; // cents (available_funds - total_assigned = Actual's "To Budget")
+  total_spent: number; // cents (sum of expense envelopes' spent_amount)
+  total_remaining: number; // cents (sum of expense envelopes' remaining_amount)
   uncategorized_count: number;
   uncategorized_net: number; // cents (raw sum of uncategorized tx amounts)
   period_inflows: number; // cents (sum of positive tx amounts in this period)
@@ -24,6 +43,15 @@ export interface AccountInfo {
   balance: number; // cents, sum of all synced transactions
   opening_balance: number; // cents, balance before the period start
   last_synced_at: string | null;
+}
+
+export interface AccountSummary {
+  id: string;
+  name: string;
+  offbudget: boolean;
+  closed: boolean;
+  balance: number;
+  opening_balance: number;
 }
 
 export interface DayActivity {
@@ -40,6 +68,7 @@ export interface PeriodDashboard {
   daily_activity: Record<string, DayActivity>;
   cachedActualCategoryCount: number;
   account: AccountInfo;
+  accounts: AccountSummary[];
 }
 
 export interface CreatePeriodInput {
@@ -69,6 +98,7 @@ export interface CreateEnvelopeInput {
   name: string;
   assigned_amount: number;
   group_name?: string;
+  is_income?: boolean;
 }
 
 export interface UpdateEnvelopeInput {
@@ -82,11 +112,6 @@ export interface ImportFromActualResult {
   importedCount: number;
   matchedToPeriodCount: number;
   categoriesCachedCount: number;
-  envelopesCreatedCount: number;
-  autoCategorizedCount: number;
-}
-
-export interface ImportPeriodCategoriesResult {
   envelopesCreatedCount: number;
   autoCategorizedCount: number;
 }
@@ -233,6 +258,59 @@ export class BudgetService {
       .run(key, value);
   }
 
+  getAccountsSummary(periodStartDate?: string): AccountSummary[] {
+    const accounts = this.db
+      .prepare(
+        'SELECT id, name, offbudget, closed, sort_order FROM accounts WHERE closed = 0 ORDER BY sort_order ASC, name ASC',
+      )
+      .all() as AccountRecord[];
+
+    const balancesByAcct = new Map<string, number>();
+    const balRows = this.db
+      .prepare('SELECT account_id, COALESCE(SUM(amount), 0) AS total FROM transactions GROUP BY account_id')
+      .all() as Array<{ account_id: string | null; total: number }>;
+    for (const r of balRows) {
+      if (r.account_id) balancesByAcct.set(r.account_id, r.total);
+    }
+
+    const openingByAcct = new Map<string, number>();
+    if (periodStartDate) {
+      const openRows = this.db
+        .prepare(
+          'SELECT account_id, COALESCE(SUM(amount), 0) AS total FROM transactions WHERE date < ? GROUP BY account_id',
+        )
+        .all(periodStartDate) as Array<{ account_id: string | null; total: number }>;
+      for (const r of openRows) {
+        if (r.account_id) openingByAcct.set(r.account_id, r.total);
+      }
+    }
+
+    if (accounts.length > 0) {
+      return accounts.map((acc) => ({
+        id: acc.id,
+        name: acc.name,
+        offbudget: Boolean(acc.offbudget),
+        closed: Boolean(acc.closed),
+        balance: balancesByAcct.get(acc.id) ?? 0,
+        opening_balance: openingByAcct.get(acc.id) ?? 0,
+      }));
+    }
+
+    // Fallback single-account summary if accounts table has not been populated yet
+    const info = this.getAccountInfo(periodStartDate);
+    if (!info.name && info.balance === 0) return [];
+    return [
+      {
+        id: '__default__',
+        name: info.name || 'Bank account',
+        offbudget: false,
+        closed: false,
+        balance: info.balance,
+        opening_balance: info.opening_balance,
+      },
+    ];
+  }
+
   getAccountInfo(periodStartDate?: string): AccountInfo {
     const total = this.db
       .prepare('SELECT COALESCE(SUM(amount), 0) AS total FROM transactions')
@@ -327,7 +405,7 @@ export class BudgetService {
 
       const newPeriodId = Number(result.lastInsertRowid);
 
-      // Copy envelopes from the nearest existing period, or fall back to cached Actual categories
+      // Copy category structure with assigned_amount = 0 (like Actual Budget: new months start at 0 budgeted while positive balances roll over)
       const nearest = this.db
         .prepare(
           `
@@ -344,46 +422,37 @@ export class BudgetService {
       if (nearest) {
         const sourceEnvelopes = this.db
           .prepare(
-            'SELECT name, group_name, sort_order, assigned_amount FROM envelopes WHERE period_id = ? ORDER BY sort_order ASC, id ASC',
+            'SELECT name, category_key, group_name, sort_order, is_income FROM envelopes WHERE period_id = ? ORDER BY sort_order ASC, id ASC',
           )
           .all(nearest.id) as Array<{
           name: string;
+          category_key: string;
           group_name: string;
           sort_order: number;
-          assigned_amount: number;
+          is_income: number;
         }>;
         const insertEnv = this.db.prepare(
-          'INSERT INTO envelopes (period_id, name, group_name, sort_order, assigned_amount) VALUES (?, ?, ?, ?, ?)',
+          'INSERT INTO envelopes (period_id, name, category_key, group_name, sort_order, is_income, assigned_amount) VALUES (?, ?, ?, ?, ?, ?, 0)',
         );
         for (const env of sourceEnvelopes) {
-          insertEnv.run(newPeriodId, env.name, env.group_name, env.sort_order, env.assigned_amount);
+          insertEnv.run(
+            newPeriodId,
+            env.name,
+            env.category_key || normalizeNameKey(env.name),
+            env.group_name,
+            env.sort_order,
+            env.is_income,
+          );
           seeded += 1;
         }
       }
 
       if (seeded === 0) {
-        this.seedMissingEnvelopesFromActualInternal(newPeriodId);
+        this.seedMissingEnvelopesFromActualInternal(newPeriodId, false);
       }
 
       this.reconcileTransactionPeriodsInternal();
       this.autoCategorizePeriodTransactionsInternal(newPeriodId);
-
-      // Auto-populate allocated_income from uncategorized positive bank inflows (salary / starting balance)
-      const inflowRow = this.db
-        .prepare(
-          `
-          SELECT COALESCE(SUM(amount), 0) AS total
-          FROM transactions
-          WHERE period_id = ? AND amount > 0 AND envelope_id IS NULL
-          `,
-        )
-        .get(newPeriodId) as { total: number };
-
-      if (inflowRow.total > 0) {
-        this.db
-          .prepare('UPDATE periods SET allocated_income = ? WHERE id = ?')
-          .run(inflowRow.total, newPeriodId);
-      }
 
       return newPeriodId;
     })();
@@ -410,49 +479,216 @@ export class BudgetService {
     return created;
   }
 
-  getPeriodDashboard(periodId: number): PeriodDashboard {
-    const period = this.getPeriod(periodId);
+  copyPreviousPeriodBudget(periodId: number): { updatedCount: number } {
+    const target = this.getPeriod(periodId);
+    const prev = this.findAdjacentPeriodInternal(target, 'prev');
+    if (!prev) {
+      throw new NotFoundError('No previous period found to copy budgeted amounts from.');
+    }
 
-    const envelopes = this.db
+    return this.db.transaction(() => {
+      const prevEnvs = this.db
+        .prepare(
+          'SELECT name, category_key, assigned_amount FROM envelopes WHERE period_id = ? AND is_income = 0',
+        )
+        .all(prev.id) as Array<{ name: string; category_key: string; assigned_amount: number }>;
+      const prevMap = new Map(
+        prevEnvs.map((e) => [e.category_key || normalizeNameKey(e.name), e.assigned_amount]),
+      );
+
+      const targetEnvs = this.db
+        .prepare('SELECT id, name, category_key FROM envelopes WHERE period_id = ? AND is_income = 0')
+        .all(periodId) as Array<{ id: number; name: string; category_key: string }>;
+
+      const updateStmt = this.db.prepare('UPDATE envelopes SET assigned_amount = ? WHERE id = ?');
+      let updatedCount = 0;
+
+      for (const env of targetEnvs) {
+        const key = env.category_key || normalizeNameKey(env.name);
+        const amt = prevMap.get(key);
+        if (amt !== undefined) {
+          updateStmt.run(amt, env.id);
+          updatedCount += 1;
+        }
+      }
+
+      return { updatedCount };
+    })();
+  }
+
+  getPeriodDashboard(periodId: number): PeriodDashboard {
+    const targetPeriod = this.getPeriod(periodId);
+
+    // Walk all periods chronologically up to targetPeriod to compute exact Actual-style envelope rollover
+    const allPeriods = this.db
+      .prepare(
+        'SELECT id, name, period_key, start_date, end_date, allocated_income FROM periods ORDER BY start_date ASC, id ASC',
+      )
+      .all() as Period[];
+
+    const envAggRows = this.db
       .prepare(
         `
         SELECT
           e.id,
           e.period_id,
           e.name,
+          e.category_key,
           e.group_name,
           e.sort_order,
+          e.is_income,
           e.assigned_amount,
-          COALESCE(-SUM(t.amount), 0) AS spent_amount,
-          e.assigned_amount - COALESCE(-SUM(t.amount), 0) AS remaining_amount,
+          COALESCE(SUM(t.amount), 0) AS tx_sum,
+          COALESCE(SUM(CASE WHEN t.amount < 0 THEN -t.amount ELSE 0 END), 0) AS outflow_amount,
+          COALESCE(SUM(CASE WHEN t.amount > 0 THEN t.amount ELSE 0 END), 0) AS inflow_amount,
           COUNT(t.id) AS transaction_count
         FROM envelopes e
         LEFT JOIN transactions t
           ON t.envelope_id = e.id AND t.period_id = e.period_id
-        WHERE e.period_id = ?
         GROUP BY e.id
-        ORDER BY e.sort_order ASC, e.id ASC
+        ORDER BY e.is_income ASC, e.sort_order ASC, e.id ASC
         `,
       )
-      .all(periodId) as EnvelopeWithStats[];
+      .all() as Array<
+      Envelope & {
+        tx_sum: number;
+        outflow_amount: number;
+        inflow_amount: number;
+        transaction_count: number;
+      }
+    >;
+
+    const envsByPeriod = new Map<number, typeof envAggRows>();
+    for (const row of envAggRows) {
+      const list = envsByPeriod.get(row.period_id);
+      if (list) list.push(row);
+      else envsByPeriod.set(row.period_id, [row]);
+    }
+
+    let prevToBudget = 0;
+    let prevOverspentTotal = 0;
+    let prevCategoryBalances = new Map<string, number>();
+
+    let targetEnvelopes: EnvelopeWithStats[] = [];
+    let targetSummary: PeriodSummary | null = null;
+
+    for (const p of allPeriods) {
+      const pEnvs = envsByPeriod.get(p.id) ?? [];
+      const fromLastMonth = prevToBudget;
+      const overspentLastMonth = prevOverspentTotal;
+
+      let totalAssigned = 0;
+      let totalSpent = 0;
+      let totalRemaining = 0;
+      let categorizedIncome = 0;
+      let nextOverspentTotal = 0;
+
+      // Carry forward positive balances for any category not explicitly present in period p
+      const nextCategoryBalances = new Map<string, number>();
+      for (const [k, v] of prevCategoryBalances.entries()) {
+        if (v > 0) nextCategoryBalances.set(k, v);
+      }
+
+      const computedEnvs: EnvelopeWithStats[] = [];
+
+      for (const env of pEnvs) {
+        if (env.is_income) {
+          const receivedAmount = env.tx_sum;
+          categorizedIncome += receivedAmount;
+          computedEnvs.push({
+            id: env.id,
+            period_id: env.period_id,
+            name: env.name,
+            category_key: env.category_key || normalizeNameKey(env.name),
+            group_name: env.group_name || 'Income',
+            sort_order: env.sort_order,
+            is_income: 1,
+            assigned_amount: 0,
+            carryover_in: 0,
+            spent_amount: 0,
+            outflow_amount: env.outflow_amount,
+            inflow_amount: env.inflow_amount,
+            received_amount: receivedAmount,
+            remaining_amount: receivedAmount,
+            transaction_count: env.transaction_count,
+          });
+        } else {
+          const key = env.category_key || normalizeNameKey(env.name);
+          const carryoverIn = Math.max(0, prevCategoryBalances.get(key) ?? 0);
+          const spentAmount = -env.tx_sum;
+          const remainingAmount = carryoverIn + env.assigned_amount - spentAmount;
+
+          totalAssigned += env.assigned_amount;
+          totalSpent += spentAmount;
+          totalRemaining += remainingAmount;
+
+          if (remainingAmount < 0) {
+            nextOverspentTotal += remainingAmount;
+            nextCategoryBalances.set(key, 0);
+          } else {
+            nextCategoryBalances.set(key, remainingAmount);
+          }
+
+          computedEnvs.push({
+            id: env.id,
+            period_id: env.period_id,
+            name: env.name,
+            category_key: key,
+            group_name: env.group_name,
+            sort_order: env.sort_order,
+            is_income: 0,
+            assigned_amount: env.assigned_amount,
+            carryover_in: carryoverIn,
+            spent_amount: spentAmount,
+            outflow_amount: env.outflow_amount,
+            inflow_amount: env.inflow_amount,
+            received_amount: 0,
+            remaining_amount: remainingAmount,
+            transaction_count: env.transaction_count,
+          });
+        }
+      }
+
+      const manualIncome = p.allocated_income;
+      const periodIncome = categorizedIncome + manualIncome;
+      const availableFunds = fromLastMonth + periodIncome + overspentLastMonth;
+      const toBudget = availableFunds - totalAssigned;
+
+      if (p.id === targetPeriod.id) {
+        targetEnvelopes = computedEnvs;
+        targetSummary = {
+          from_last_month: fromLastMonth,
+          categorized_income: categorizedIncome,
+          manual_income: manualIncome,
+          allocated_income: periodIncome,
+          overspent_last_month: overspentLastMonth,
+          available_funds: availableFunds,
+          total_assigned: totalAssigned,
+          unallocated_income: toBudget,
+          total_spent: totalSpent,
+          total_remaining: totalRemaining,
+          uncategorized_count: 0,
+          uncategorized_net: 0,
+          period_inflows: 0,
+        };
+        break;
+      }
+
+      prevToBudget = toBudget;
+      prevOverspentTotal = nextOverspentTotal;
+      prevCategoryBalances = nextCategoryBalances;
+    }
 
     const transactions = this.db
       .prepare(
         `
-        SELECT id, imported_id, period_id, envelope_id, date, payee, notes, amount, actual_category
+        SELECT id, imported_id, period_id, envelope_id, account_id, account_name, date, payee, notes, amount, actual_category
         FROM transactions
         WHERE period_id = ?
         ORDER BY date DESC, id DESC
         `,
       )
       .all(periodId) as Transaction[];
-
-    let totalAssigned = 0;
-    let totalSpent = 0;
-    for (const env of envelopes) {
-      totalAssigned += env.assigned_amount;
-      totalSpent += env.spent_amount;
-    }
 
     let uncategorizedCount = 0;
     let uncategorizedNet = 0;
@@ -476,27 +712,38 @@ export class BudgetService {
     }
 
     const summary: PeriodSummary = {
-      allocated_income: period.allocated_income,
-      total_assigned: totalAssigned,
-      unallocated_income: period.allocated_income - totalAssigned,
-      total_spent: totalSpent,
-      total_remaining: totalAssigned - totalSpent,
+      ...(targetSummary ?? {
+        from_last_month: 0,
+        categorized_income: 0,
+        manual_income: targetPeriod.allocated_income,
+        allocated_income: targetPeriod.allocated_income,
+        overspent_last_month: 0,
+        available_funds: targetPeriod.allocated_income,
+        total_assigned: 0,
+        unallocated_income: targetPeriod.allocated_income,
+        total_spent: 0,
+        total_remaining: 0,
+        uncategorized_count: 0,
+        uncategorized_net: 0,
+        period_inflows: 0,
+      }),
       uncategorized_count: uncategorizedCount,
       uncategorized_net: uncategorizedNet,
       period_inflows: periodInflows,
     };
 
-    const monthKey = period.period_key ?? paycheckMonthKeyForDate(period.end_date);
+    const monthKey = targetPeriod.period_key ?? paycheckMonthKeyForDate(targetPeriod.end_date);
 
     return {
-      period,
+      period: targetPeriod,
       month_key: monthKey,
       summary,
-      envelopes,
+      envelopes: targetEnvelopes,
       transactions,
       daily_activity: dailyActivity,
       cachedActualCategoryCount: this.getCachedActualCategoryCount(),
-      account: this.getAccountInfo(period.start_date),
+      account: this.getAccountInfo(targetPeriod.start_date),
+      accounts: this.getAccountsSummary(targetPeriod.start_date),
     };
   }
 
@@ -508,7 +755,6 @@ export class BudgetService {
       throw new ValidationError('start_date must be on or before end_date.');
     }
     const allocatedIncome = assertNonNegativeCents(input.allocated_income, 'allocated_income');
-
     const periodKey =
       input.period_key && MONTH_KEY_RE.test(input.period_key) ? input.period_key : null;
 
@@ -524,23 +770,33 @@ export class BudgetService {
       if (input.copyFromPeriodId) {
         const sourceEnvelopes = this.db
           .prepare(
-            'SELECT name, group_name, sort_order, assigned_amount FROM envelopes WHERE period_id = ? ORDER BY sort_order ASC, id ASC',
+            'SELECT name, category_key, group_name, sort_order, is_income, assigned_amount FROM envelopes WHERE period_id = ? ORDER BY sort_order ASC, id ASC',
           )
           .all(input.copyFromPeriodId) as Array<{
           name: string;
+          category_key: string;
           group_name: string;
           sort_order: number;
+          is_income: number;
           assigned_amount: number;
         }>;
 
         const insertEnv = this.db.prepare(
-          'INSERT INTO envelopes (period_id, name, group_name, sort_order, assigned_amount) VALUES (?, ?, ?, ?, ?)',
+          'INSERT INTO envelopes (period_id, name, category_key, group_name, sort_order, is_income, assigned_amount) VALUES (?, ?, ?, ?, ?, ?, ?)',
         );
         for (const env of sourceEnvelopes) {
-          insertEnv.run(newPeriodId, env.name, env.group_name, env.sort_order, env.assigned_amount);
+          insertEnv.run(
+            newPeriodId,
+            env.name,
+            env.category_key || normalizeNameKey(env.name),
+            env.group_name,
+            env.sort_order,
+            env.is_income,
+            env.is_income ? 0 : env.assigned_amount,
+          );
         }
       } else if (input.preloadFromActual !== false) {
-        this.seedMissingEnvelopesFromActualInternal(newPeriodId);
+        this.seedMissingEnvelopesFromActualInternal(newPeriodId, true);
       }
 
       this.reconcileTransactionPeriodsInternal();
@@ -645,8 +901,15 @@ export class BudgetService {
   createEnvelope(periodId: number, input: CreateEnvelopeInput): Envelope {
     this.getPeriod(periodId);
     const name = assertNonEmptyName(input.name, 'name');
-    const assignedAmount = assertNonNegativeCents(input.assigned_amount, 'assigned_amount');
-    const groupName = typeof input.group_name === 'string' ? input.group_name.trim() : '';
+    const isIncome = input.is_income ? 1 : 0;
+    const assignedAmount = isIncome ? 0 : assertNonNegativeCents(input.assigned_amount, 'assigned_amount');
+    const groupName =
+      typeof input.group_name === 'string' && input.group_name.trim()
+        ? input.group_name.trim()
+        : isIncome
+          ? 'Income'
+          : '';
+    const categoryKey = normalizeNameKey(name);
 
     const maxSort = this.db
       .prepare('SELECT COALESCE(MAX(sort_order), -1) AS max_sort FROM envelopes WHERE period_id = ?')
@@ -654,13 +917,13 @@ export class BudgetService {
 
     const result = this.db
       .prepare(
-        'INSERT INTO envelopes (period_id, name, group_name, sort_order, assigned_amount) VALUES (?, ?, ?, ?, ?)',
+        'INSERT INTO envelopes (period_id, name, category_key, group_name, sort_order, is_income, assigned_amount) VALUES (?, ?, ?, ?, ?, ?, ?)',
       )
-      .run(periodId, name, groupName, maxSort.max_sort + 1, assignedAmount);
+      .run(periodId, name, categoryKey, groupName, maxSort.max_sort + 1, isIncome, assignedAmount);
 
     return this.db
       .prepare(
-        'SELECT id, period_id, name, group_name, sort_order, assigned_amount FROM envelopes WHERE id = ?',
+        'SELECT id, period_id, name, category_key, group_name, sort_order, is_income, assigned_amount FROM envelopes WHERE id = ?',
       )
       .get(Number(result.lastInsertRowid)) as Envelope;
   }
@@ -668,7 +931,7 @@ export class BudgetService {
   updateEnvelope(envelopeId: number, input: UpdateEnvelopeInput): Envelope {
     const existing = this.db
       .prepare(
-        'SELECT id, period_id, name, group_name, sort_order, assigned_amount FROM envelopes WHERE id = ?',
+        'SELECT id, period_id, name, category_key, group_name, sort_order, is_income, assigned_amount FROM envelopes WHERE id = ?',
       )
       .get(envelopeId) as Envelope | undefined;
 
@@ -677,8 +940,9 @@ export class BudgetService {
     }
 
     const name = input.name !== undefined ? assertNonEmptyName(input.name, 'name') : existing.name;
-    const assignedAmount =
-      input.assigned_amount !== undefined
+    const assignedAmount = existing.is_income
+      ? 0
+      : input.assigned_amount !== undefined
         ? assertNonNegativeCents(input.assigned_amount, 'assigned_amount')
         : existing.assigned_amount;
     const groupName =
@@ -686,13 +950,41 @@ export class BudgetService {
         ? (typeof input.group_name === 'string' ? input.group_name.trim() : '')
         : existing.group_name;
 
-    this.db
-      .prepare('UPDATE envelopes SET name = ?, group_name = ?, assigned_amount = ? WHERE id = ?')
-      .run(name, groupName, assignedAmount, envelopeId);
+    const stableKey = existing.category_key || normalizeNameKey(existing.name);
+    const metaChanged = name !== existing.name || groupName !== existing.group_name;
+
+    this.db.transaction(() => {
+      this.db
+        .prepare(
+          'UPDATE envelopes SET name = ?, category_key = ?, group_name = ?, assigned_amount = ? WHERE id = ?',
+        )
+        .run(name, stableKey, groupName, assignedAmount, envelopeId);
+
+      // Propagate rename / group move forward to all future periods (leaving past periods untouched)
+      if (metaChanged) {
+        const currentPeriod = this.getPeriod(existing.period_id);
+        this.db
+          .prepare(
+            `
+            UPDATE envelopes
+            SET name = ?, group_name = ?, category_key = ?
+            WHERE period_id IN (
+              SELECT id FROM periods WHERE start_date > ?
+            )
+            AND (
+              category_key = ?
+              OR LOWER(TRIM(name)) = LOWER(TRIM(?))
+            )
+            `,
+          )
+          .run(name, groupName, stableKey, currentPeriod.start_date, stableKey, existing.name);
+      }
+    })();
 
     return {
       ...existing,
       name,
+      category_key: stableKey,
       group_name: groupName,
       assigned_amount: assignedAmount,
     };
@@ -713,7 +1005,7 @@ export class BudgetService {
   categorizeTransaction(transactionId: string, envelopeId: number | null): Transaction {
     const tx = this.db
       .prepare(
-        'SELECT id, imported_id, period_id, envelope_id, date, payee, notes, amount, actual_category FROM transactions WHERE id = ?',
+        'SELECT id, imported_id, period_id, envelope_id, account_id, account_name, date, payee, notes, amount, actual_category FROM transactions WHERE id = ?',
       )
       .get(transactionId) as Transaction | undefined;
 
@@ -754,7 +1046,6 @@ export class BudgetService {
       .prepare('SELECT MAX(end_date) AS max_end FROM periods')
       .get() as { max_end: string | null };
 
-    // Fetch all historical transactions from Actual so any custom period dates are already populated
     const startDate = '2000-01-01';
     const endDate = bounds.max_end && bounds.max_end > today ? bounds.max_end : today;
 
@@ -764,19 +1055,45 @@ export class BudgetService {
   importFromActual(
     categories: ActualCategorySummary[],
     records: ActualTransactionRecord[],
+    syncedAccounts?: ActualAccountSummary[],
   ): ImportFromActualResult {
     return this.db.transaction(() => {
-      // 1. Refresh cached Actual categories
+      // 0. Refresh synced accounts
+      if (syncedAccounts && syncedAccounts.length > 0) {
+        const upsertAcct = this.db.prepare(
+          `
+          INSERT INTO accounts (id, name, offbudget, closed, sort_order)
+          VALUES (?, ?, ?, ?, ?)
+          ON CONFLICT(id) DO UPDATE SET
+            name = excluded.name,
+            offbudget = excluded.offbudget,
+            closed = excluded.closed,
+            sort_order = excluded.sort_order
+          `,
+        );
+        syncedAccounts.forEach((acc, idx) => {
+          upsertAcct.run(acc.id, acc.name, acc.offbudget ? 1 : 0, acc.closed ? 1 : 0, idx);
+        });
+      }
+
+      // 1. Refresh cached Actual categories (including Income categories!)
       if (categories.length > 0) {
         this.db.prepare('DELETE FROM actual_categories').run();
         const insertCat = this.db.prepare(
           `
-          INSERT INTO actual_categories (id, name, group_name, default_assigned, sort_order)
-          VALUES (?, ?, ?, ?, ?)
+          INSERT INTO actual_categories (id, name, group_name, is_income, default_assigned, sort_order)
+          VALUES (?, ?, ?, ?, ?, ?)
           `,
         );
         for (const cat of categories) {
-          insertCat.run(cat.id, cat.name, cat.groupName, cat.budgeted, cat.sortOrder);
+          insertCat.run(
+            cat.id,
+            cat.name,
+            cat.groupName,
+            cat.isIncome ? 1 : 0,
+            cat.isIncome ? 0 : cat.budgeted,
+            cat.sortOrder,
+          );
         }
       }
 
@@ -795,23 +1112,25 @@ export class BudgetService {
       };
 
       const findById = this.db.prepare(
-        'SELECT id, period_id, actual_category FROM transactions WHERE id = ?',
+        'SELECT id, period_id, actual_category, account_id FROM transactions WHERE id = ?',
       );
       const findByImportedId = this.db.prepare(
-        'SELECT id, period_id, actual_category FROM transactions WHERE imported_id = ?',
+        'SELECT id, period_id, actual_category, account_id FROM transactions WHERE imported_id = ?',
       );
       const updateExistingMeta = this.db.prepare(
         `
         UPDATE transactions
         SET period_id = COALESCE(period_id, ?),
-            actual_category = COALESCE(actual_category, ?)
+            actual_category = COALESCE(actual_category, ?),
+            account_id = COALESCE(account_id, ?),
+            account_name = COALESCE(account_name, ?)
         WHERE id = ?
         `,
       );
       const insertTx = this.db.prepare(
         `
-        INSERT INTO transactions (id, imported_id, period_id, envelope_id, date, payee, notes, amount, actual_category)
-        VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?)
+        INSERT INTO transactions (id, imported_id, period_id, envelope_id, account_id, account_name, date, payee, notes, amount, actual_category)
+        VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?)
         `,
       );
 
@@ -820,13 +1139,23 @@ export class BudgetService {
 
       for (const rec of records) {
         const existingById = findById.get(rec.id) as
-          | { id: string; period_id: number | null; actual_category: string | null }
+          | {
+              id: string;
+              period_id: number | null;
+              actual_category: string | null;
+              account_id: string | null;
+            }
           | undefined;
         const existing =
           existingById ??
           (rec.imported_id
             ? (findByImportedId.get(rec.imported_id) as
-                | { id: string; period_id: number | null; actual_category: string | null }
+                | {
+                    id: string;
+                    period_id: number | null;
+                    actual_category: string | null;
+                    account_id: string | null;
+                  }
                 | undefined)
             : undefined);
 
@@ -836,9 +1165,10 @@ export class BudgetService {
         if (existing) {
           if (
             (existing.period_id === null && periodId !== null) ||
-            (existing.actual_category === null && actualCat !== null)
+            (existing.actual_category === null && actualCat !== null) ||
+            (existing.account_id === null && rec.account_id !== null)
           ) {
-            updateExistingMeta.run(periodId, actualCat, existing.id);
+            updateExistingMeta.run(periodId, actualCat, rec.account_id, rec.account_name, existing.id);
           }
           continue;
         }
@@ -847,6 +1177,8 @@ export class BudgetService {
           rec.id,
           rec.imported_id,
           periodId,
+          rec.account_id,
+          rec.account_name,
           rec.date,
           rec.payee,
           rec.notes,
@@ -898,9 +1230,9 @@ export class BudgetService {
         }).length;
       }
 
-      // 4. Seed envelopes from Actual for any empty period, and auto-categorize uncategorized transactions
+      // 4. Seed envelopes from Actual for empty periods (and ensure Income categories exist in all periods!), then auto-categorize
       const allPeriods = this.db
-        .prepare('SELECT id FROM periods ORDER BY start_date DESC, id DESC')
+        .prepare('SELECT id FROM periods ORDER BY start_date ASC, id ASC')
         .all() as Array<{ id: number }>;
 
       let envelopesCreatedCount = 0;
@@ -912,27 +1244,14 @@ export class BudgetService {
       for (const p of allPeriods) {
         const { count } = countEnvelopes.get(p.id) as { count: number };
         if (count === 0) {
-          envelopesCreatedCount += this.seedMissingEnvelopesFromActualInternal(p.id);
+          // Newly auto-created period gets 0 assigned_amount (only first period gets Actual's default_assigned if single-period)
+          const useDefaults = allPeriods.length === 1;
+          envelopesCreatedCount += this.seedMissingEnvelopesFromActualInternal(p.id, useDefaults);
+        } else {
+          // Always ensure income categories exist in existing periods so Salary / Starting Balances categorize cleanly
+          envelopesCreatedCount += this.seedMissingIncomeCategoriesInternal(p.id);
         }
         autoCategorizedCount += this.autoCategorizePeriodTransactionsInternal(p.id);
-      }
-
-      // Initialize allocated_income from uncategorized inflows for any newly auto-created periods
-      for (const pid of newlyCreatedPeriodIds) {
-        const inflowRow = this.db
-          .prepare(
-            `
-            SELECT COALESCE(SUM(amount), 0) AS total
-            FROM transactions
-            WHERE period_id = ? AND amount > 0 AND envelope_id IS NULL
-            `,
-          )
-          .get(pid) as { total: number };
-        if (inflowRow.total > 0) {
-          this.db
-            .prepare('UPDATE periods SET allocated_income = ? WHERE id = ?')
-            .run(inflowRow.total, pid);
-        }
       }
 
       return {
@@ -946,50 +1265,72 @@ export class BudgetService {
     })();
   }
 
-  importActualCategoriesIntoPeriod(
-    periodId: number,
-    freshCategories?: ActualCategorySummary[],
-  ): ImportPeriodCategoriesResult {
-    this.getPeriod(periodId);
-    return this.db.transaction(() => {
-      if (freshCategories && freshCategories.length > 0) {
-        this.db.prepare('DELETE FROM actual_categories').run();
-        const insertCat = this.db.prepare(
-          `
-          INSERT INTO actual_categories (id, name, group_name, default_assigned, sort_order)
-          VALUES (?, ?, ?, ?, ?)
-          `,
-        );
-        for (const cat of freshCategories) {
-          insertCat.run(cat.id, cat.name, cat.groupName, cat.budgeted, cat.sortOrder);
-        }
-      }
-
-      const envelopesCreatedCount = this.seedMissingEnvelopesFromActualInternal(periodId);
-      const autoCategorizedCount = this.autoCategorizePeriodTransactionsInternal(periodId);
-      return { envelopesCreatedCount, autoCategorizedCount };
-    })();
-  }
-
-  private seedMissingEnvelopesFromActualInternal(periodId: number): number {
+  private seedMissingIncomeCategoriesInternal(periodId: number): number {
     const cached = this.db
       .prepare(
-        'SELECT id, name, group_name, default_assigned, sort_order FROM actual_categories ORDER BY sort_order ASC',
+        'SELECT id, name, group_name, is_income, default_assigned, sort_order FROM actual_categories WHERE is_income = 1 ORDER BY sort_order ASC',
       )
       .all() as CachedActualCategory[];
 
     if (cached.length === 0) return 0;
 
     const existing = this.db
-      .prepare('SELECT id, name, group_name FROM envelopes WHERE period_id = ?')
-      .all(periodId) as Array<{ id: number; name: string; group_name: string }>;
+      .prepare('SELECT id, name, category_key, is_income FROM envelopes WHERE period_id = ?')
+      .all(periodId) as Array<{ id: number; name: string; category_key: string; is_income: number }>;
 
-    const existingByName = new Map(existing.map((e) => [normalizeNameKey(e.name), e]));
+    const existingKeys = new Set<string>();
+    for (const e of existing) {
+      existingKeys.add(normalizeNameKey(e.name));
+      if (e.category_key) existingKeys.add(e.category_key);
+    }
+
     const insertEnv = this.db.prepare(
-      'INSERT INTO envelopes (period_id, name, group_name, sort_order, assigned_amount) VALUES (?, ?, ?, ?, ?)',
+      'INSERT INTO envelopes (period_id, name, category_key, group_name, sort_order, is_income, assigned_amount) VALUES (?, ?, ?, ?, ?, 1, 0)',
+    );
+
+    let created = 0;
+    for (const cat of cached) {
+      const key = normalizeNameKey(cat.name);
+      if (!key || existingKeys.has(key)) continue;
+      insertEnv.run(periodId, cat.name, key, cat.group_name || 'Income', cat.sort_order);
+      created += 1;
+    }
+    return created;
+  }
+
+  private seedMissingEnvelopesFromActualInternal(
+    periodId: number,
+    useDefaultAssigned = false,
+  ): number {
+    const cached = this.db
+      .prepare(
+        'SELECT id, name, group_name, is_income, default_assigned, sort_order FROM actual_categories ORDER BY is_income ASC, sort_order ASC',
+      )
+      .all() as CachedActualCategory[];
+
+    if (cached.length === 0) return 0;
+
+    const existing = this.db
+      .prepare('SELECT id, name, category_key, group_name, is_income FROM envelopes WHERE period_id = ?')
+      .all(periodId) as Array<{
+      id: number;
+      name: string;
+      category_key: string;
+      group_name: string;
+      is_income: number;
+    }>;
+
+    const existingByKey = new Map<string, (typeof existing)[number]>();
+    for (const e of existing) {
+      existingByKey.set(normalizeNameKey(e.name), e);
+      if (e.category_key) existingByKey.set(e.category_key, e);
+    }
+
+    const insertEnv = this.db.prepare(
+      'INSERT INTO envelopes (period_id, name, category_key, group_name, sort_order, is_income, assigned_amount) VALUES (?, ?, ?, ?, ?, ?, ?)',
     );
     const backfillGroup = this.db.prepare(
-      'UPDATE envelopes SET group_name = ?, sort_order = ? WHERE id = ?',
+      'UPDATE envelopes SET group_name = ?, sort_order = ?, is_income = ? WHERE id = ?',
     );
 
     let created = 0;
@@ -997,22 +1338,33 @@ export class BudgetService {
       const key = normalizeNameKey(cat.name);
       if (!key) continue;
 
-      const match = existingByName.get(key);
+      const match = existingByKey.get(key);
       if (match) {
-        if (!match.group_name && cat.group_name) {
-          backfillGroup.run(cat.group_name, cat.sort_order, match.id);
+        if ((!match.group_name && cat.group_name) || match.is_income !== cat.is_income) {
+          backfillGroup.run(cat.group_name, cat.sort_order, cat.is_income, match.id);
         }
         continue;
       }
 
+      const assigned =
+        !cat.is_income && useDefaultAssigned ? Math.max(0, Math.round(cat.default_assigned)) : 0;
+
       insertEnv.run(
         periodId,
         cat.name,
-        cat.group_name,
+        key,
+        cat.group_name || (cat.is_income ? 'Income' : ''),
         cat.sort_order,
-        Math.max(0, Math.round(cat.default_assigned)),
+        cat.is_income,
+        assigned,
       );
-      existingByName.set(key, { id: -1, name: cat.name, group_name: cat.group_name });
+      existingByKey.set(key, {
+        id: -1,
+        name: cat.name,
+        category_key: key,
+        group_name: cat.group_name,
+        is_income: cat.is_income,
+      });
       created += 1;
     }
 
@@ -1021,16 +1373,17 @@ export class BudgetService {
 
   private autoCategorizePeriodTransactionsInternal(periodId: number): number {
     const envelopes = this.db
-      .prepare('SELECT id, name FROM envelopes WHERE period_id = ? ORDER BY id ASC')
-      .all(periodId) as Array<{ id: number; name: string }>;
+      .prepare('SELECT id, name, category_key FROM envelopes WHERE period_id = ? ORDER BY id ASC')
+      .all(periodId) as Array<{ id: number; name: string; category_key: string }>;
 
     if (envelopes.length === 0) return 0;
 
-    const envByName = new Map<string, number>();
+    const envByKey = new Map<string, number>();
     for (const env of envelopes) {
-      const key = normalizeNameKey(env.name);
-      if (!envByName.has(key)) {
-        envByName.set(key, env.id);
+      const nameKey = normalizeNameKey(env.name);
+      if (!envByKey.has(nameKey)) envByKey.set(nameKey, env.id);
+      if (env.category_key && !envByKey.has(env.category_key)) {
+        envByKey.set(env.category_key, env.id);
       }
     }
 
@@ -1048,7 +1401,7 @@ export class BudgetService {
     let matched = 0;
 
     for (const tx of uncategorized) {
-      const envId = envByName.get(normalizeNameKey(tx.actual_category));
+      const envId = envByKey.get(normalizeNameKey(tx.actual_category));
       if (envId !== undefined) {
         updateStmt.run(envId, tx.id);
         matched += 1;
@@ -1145,7 +1498,7 @@ export class BudgetService {
     const transactions = this.db
       .prepare(
         `
-        SELECT t.id, t.date, t.period_id, t.envelope_id, e.name AS envelope_name
+        SELECT t.id, t.date, t.period_id, t.envelope_id, e.name AS envelope_name, e.category_key AS envelope_key
         FROM transactions t
         LEFT JOIN envelopes e ON e.id = t.envelope_id
         `,
@@ -1156,10 +1509,16 @@ export class BudgetService {
       period_id: number | null;
       envelope_id: number | null;
       envelope_name: string | null;
+      envelope_key: string | null;
     }>;
 
     const findMatchingEnvelope = this.db.prepare(
-      'SELECT id FROM envelopes WHERE period_id = ? AND LOWER(TRIM(name)) = LOWER(TRIM(?)) LIMIT 1',
+      `
+      SELECT id FROM envelopes
+      WHERE period_id = ?
+        AND (category_key = ? OR LOWER(TRIM(name)) = LOWER(TRIM(?)))
+      LIMIT 1
+      `,
     );
     const updateStmt = this.db.prepare(
       'UPDATE transactions SET period_id = ?, envelope_id = ? WHERE id = ?',
@@ -1169,10 +1528,12 @@ export class BudgetService {
       const nextPeriodId = matchPeriodId(tx.date);
       if (nextPeriodId !== tx.period_id) {
         let nextEnvelopeId: number | null = null;
-        if (nextPeriodId !== null && tx.envelope_name) {
-          const matched = findMatchingEnvelope.get(nextPeriodId, tx.envelope_name) as
-            | { id: number }
-            | undefined;
+        if (nextPeriodId !== null && (tx.envelope_key || tx.envelope_name)) {
+          const matched = findMatchingEnvelope.get(
+            nextPeriodId,
+            tx.envelope_key ?? '',
+            tx.envelope_name ?? '',
+          ) as { id: number } | undefined;
           nextEnvelopeId = matched?.id ?? null;
         }
         updateStmt.run(nextPeriodId, nextEnvelopeId, tx.id);

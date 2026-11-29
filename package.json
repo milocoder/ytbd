@@ -10,6 +10,7 @@
   "scripts": {
     "dev": "tsx watch src/server.ts",
     "start": "node dist/server.js",
+    "backup": "tsx src/scripts/backup.ts",
     "test": "tsx --test tests/*.test.ts",
     "test:sync": "tsx src/scripts/test-sync.ts",
     "typecheck": "tsc --noEmit",

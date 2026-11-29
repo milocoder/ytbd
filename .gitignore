@@ -3,11 +3,12 @@
 .env.local
 .env.*.local
 
-# SQLite database files
+# SQLite database files & nightly backups
 *.db
 *.db-wal
 *.db-shm
 *.db-journal
+backups/
 
 # Actual Budget local sync cache
 actual-cache/

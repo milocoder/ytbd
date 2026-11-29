@@ -6,6 +6,7 @@ const COLLAPSED_KEY = 'ytbd-collapsed-groups';
 
 const state = {
   view: 'budget', // 'budget' | 'account'
+  selectedAccountId: 'all', // 'all' | account uuid
   config: null,
   periods: [],
   currentMonthKey: null,
@@ -16,7 +17,6 @@ const state = {
   selectedEnvelopeFilterId: null,
   searchQuery: '',
   syncing: false,
-  importingCategories: false,
   navigating: false,
   collapsedGroups: new Set(JSON.parse(localStorage.getItem(COLLAPSED_KEY) || '[]')),
 };
@@ -27,8 +27,7 @@ const els = {
   // sidebar
   navItems: document.querySelectorAll('[data-nav]'),
   sbAllBalance: $('sb-all-balance'),
-  sbAccountName: $('sb-account-name'),
-  sbAccountBalance: $('sb-account-balance'),
+  sbAccountList: $('sb-account-list'),
   sbUncatItem: $('sb-uncat-item'),
   sbUncatCount: $('sb-uncat-count'),
   sbLastSynced: $('sb-last-synced'),
@@ -57,8 +56,7 @@ const els = {
   periodDates: $('period-dates'),
   monthStrip: $('month-strip'),
   editPeriodBtn: $('edit-period-btn'),
-  newPeriodBtn: $('new-period-btn'),
-  importCategoriesBtn: $('import-categories-btn'),
+  copyPrevBudgetBtn: $('copy-prev-budget-btn'),
   uncatNotice: $('uncat-notice'),
   uncatNoticeText: $('uncat-notice-text'),
   agendaEditDatesBtn: $('agenda-edit-dates-btn'),
@@ -67,9 +65,13 @@ const els = {
   agendaNextBtn: $('agenda-next-btn'),
   agendaGrid: $('agenda-grid'),
   monthTitle: $('month-title'),
+  rowFromLast: $('row-from-last'),
+  summaryFromLast: $('summary-from-last'),
   availableFunds: $('available-funds'),
+  summaryIncomeLabel: $('summary-income-label'),
+  rowOverspentLast: $('row-overspent-last'),
+  summaryOverspentLast: $('summary-overspent-last'),
   summaryBudgeted: $('summary-budgeted'),
-  summarySpent: $('summary-spent'),
   useInflowsBtn: $('use-inflows-btn'),
   toBudgetLabel: $('to-budget-label'),
   toBudgetAmount: $('to-budget-amount'),
@@ -436,16 +438,27 @@ function groupEnvelopes(envelopes) {
   const groups = [];
   const byName = new Map();
   for (const env of envelopes) {
-    const label = (env.group_name || '').trim() || 'Other';
-    let group = byName.get(label);
+    const isIncome = Boolean(env.is_income);
+    const label = (env.group_name || '').trim() || (isIncome ? 'Income' : 'Other');
+    const mapKey = `${isIncome ? 'inc:' : 'exp:'}${label}`;
+    let group = byName.get(mapKey);
     if (!group) {
-      group = { name: label, envelopes: [], assigned: 0, spent: 0, remaining: 0 };
-      byName.set(label, group);
+      group = {
+        name: label,
+        isIncome,
+        envelopes: [],
+        assigned: 0,
+        spent: 0,
+        received: 0,
+        remaining: 0,
+      };
+      byName.set(mapKey, group);
       groups.push(group);
     }
     group.envelopes.push(env);
     group.assigned += env.assigned_amount;
     group.spent += env.spent_amount;
+    group.received += env.received_amount || 0;
     group.remaining += env.remaining_amount;
   }
   return groups;
@@ -485,12 +498,32 @@ function getAccountInfo() {
   };
 }
 
+function getAccountsList() {
+  if (state.dashboard?.accounts) return state.dashboard.accounts;
+  return state.config?.accounts ?? [];
+}
+
 function renderSidebar() {
   const account = getAccountInfo();
-  const accountName = account.name || 'Bank account';
-  els.sbAccountName.textContent = accountName;
-  els.sbAccountBalance.textContent = fmt(account.balance);
+  const accounts = getAccountsList();
+
   els.sbAllBalance.textContent = fmt(account.balance);
+
+  els.sbAccountList.innerHTML = accounts
+    .map((acc) => {
+      const isActive =
+        state.view === 'account' &&
+        state.txFilter !== 'uncategorized' &&
+        state.selectedAccountId === acc.id;
+      return `
+        <a href="#account" class="acct-item ${isActive ? 'active' : ''}" data-account-id="${escapeHtml(acc.id)}">
+          <span class="acct-dot"></span>
+          <span class="acct-name" title="${escapeHtml(acc.name)}">${escapeHtml(acc.name)}</span>
+          <span class="acct-balance num">${fmt(acc.balance)}</span>
+        </a>
+      `;
+    })
+    .join('');
 
   const uncatCount = state.dashboard?.summary.uncategorized_count ?? 0;
   els.sbUncatItem.hidden = uncatCount === 0;
@@ -506,8 +539,8 @@ function renderSidebar() {
       active = nav === 'budget';
     } else if (state.txFilter === 'uncategorized') {
       active = nav === 'uncategorized';
-    } else {
-      active = nav === 'account' && !item.classList.contains('acct-item-all');
+    } else if (item.dataset.accountId === 'all') {
+      active = state.selectedAccountId === 'all';
     }
     item.classList.toggle('active', active);
   }
@@ -705,12 +738,22 @@ function renderBudget() {
     els.uncatNotice.hidden = true;
   }
 
-  // Summary box
+  // Summary box (exact Actual Budget zero-based rollover breakdown)
+  els.rowFromLast.hidden = summary.from_last_month === 0;
+  els.summaryFromLast.textContent = fmt(summary.from_last_month);
+
   if (!els.availableFunds.querySelector('input')) {
     els.availableFunds.textContent = fmt(summary.allocated_income);
   }
+  els.summaryIncomeLabel.textContent =
+    summary.manual_income > 0 && summary.categorized_income === 0
+      ? 'Planned income'
+      : 'Income';
+
+  els.rowOverspentLast.hidden = summary.overspent_last_month === 0;
+  els.summaryOverspentLast.textContent = fmt(summary.overspent_last_month);
+
   els.summaryBudgeted.textContent = fmt(-summary.total_assigned);
-  els.summarySpent.textContent = fmt(-summary.total_spent);
 
   const toBudget = summary.unallocated_income;
   els.toBudgetAmount.textContent = fmt(toBudget);
@@ -719,7 +762,12 @@ function renderBudget() {
   els.toBudgetLabel.classList.toggle('negative', toBudget < 0);
   els.toBudgetLabel.textContent = toBudget < 0 ? 'Overbudgeted' : 'To Budget';
 
-  if (summary.period_inflows > 0 && summary.period_inflows !== summary.allocated_income) {
+  // Only suggest bank inflows if no Income category transactions exist yet
+  if (
+    summary.categorized_income === 0 &&
+    summary.period_inflows > 0 &&
+    summary.period_inflows !== summary.manual_income
+  ) {
     els.useInflowsBtn.hidden = false;
     els.useInflowsBtn.textContent = `Use bank inflows (${fmt(summary.period_inflows)})`;
   } else {
@@ -730,13 +778,12 @@ function renderBudget() {
   els.totalBudgeted.textContent = fmt(summary.total_assigned);
   els.totalSpent.textContent = fmt(-summary.total_spent);
   els.totalBalance.textContent = fmt(summary.total_remaining);
-  els.totalBalance.style.color =
-    summary.total_remaining < 0 ? 'var(--red)' : '';
+  els.totalBalance.style.color = summary.total_remaining < 0 ? 'var(--red)' : '';
 
   // Group datalist for modal
   const groups = groupEnvelopes(envelopes);
   els.groupNameOptions.innerHTML = groups
-    .filter((g) => g.name !== 'Other')
+    .filter((g) => !g.isIncome && g.name !== 'Other')
     .map((g) => `<option value="${escapeHtml(g.name)}"></option>`)
     .join('');
 
@@ -750,6 +797,42 @@ function renderBudget() {
   const rows = [];
   for (const group of groups) {
     const collapsed = state.collapsedGroups.has(group.name);
+    if (group.isIncome) {
+      rows.push(`
+        <tr class="bt-group bt-group-income ${collapsed ? 'collapsed' : ''}" data-group="${escapeHtml(group.name)}">
+          <td>
+            <div class="bt-group-name">
+              <button type="button" class="bt-group-toggle" data-action="toggle-group" aria-label="Toggle group">
+                <svg><use href="#i-chevron-down" /></svg>
+              </button>
+              <span class="bt-group-label" data-action="toggle-group">${escapeHtml(group.name)}</span>
+            </div>
+          </td>
+          <td></td>
+          <td class="bt-income-received-head">Received</td>
+          <td class="bt-amount num"><span class="bal num ${balanceClass(group.received)}">${fmt(group.received)}</span></td>
+        </tr>
+      `);
+      if (collapsed) continue;
+      for (const env of group.envelopes) {
+        rows.push(`
+          <tr class="bt-cat" data-env-id="${env.id}">
+            <td class="bt-cat-name-cell">
+              <div class="bt-cat-name">
+                <span class="bt-cat-label" title="${escapeHtml(env.name)}">${escapeHtml(env.name)}</span>
+              </div>
+            </td>
+            <td></td>
+            <td></td>
+            <td class="bt-amount bt-spent-cell num ${env.received_amount === 0 ? 'zero' : ''}">
+              <button type="button" class="bt-spent-link" data-action="show-category-tx" title="Show income transactions">${fmt(env.received_amount)}</button>
+            </td>
+          </tr>
+        `);
+      }
+      continue;
+    }
+
     rows.push(`
       <tr class="bt-group ${collapsed ? 'collapsed' : ''}" data-group="${escapeHtml(group.name)}">
         <td>
@@ -764,7 +847,7 @@ function renderBudget() {
           </div>
         </td>
         <td class="bt-amount num">${fmt(group.assigned)}</td>
-        <td class="bt-amount num">${fmt(-group.spent)}</td>
+        <td class="bt-amount bt-col-spent num">${fmt(-group.spent)}</td>
         <td class="bt-amount"><span class="bal num ${balanceClass(group.remaining)}">${fmt(group.remaining)}</span></td>
       </tr>
     `);
@@ -773,6 +856,26 @@ function renderBudget() {
 
     for (const env of group.envelopes) {
       const active = state.txFilter === 'envelope' && state.selectedEnvelopeFilterId === env.id;
+      const carryHint =
+        env.carryover_in > 0 ? `Includes ${fmt(env.carryover_in)} rolled over from last month` : '';
+      const hasOffsetFlows =
+        env.spent_amount === 0 && env.inflow_amount > 0 && env.outflow_amount > 0;
+      const spentDimmed = env.spent_amount === 0 && env.transaction_count === 0;
+      let spentTooltip = 'No transactions';
+      if (env.transaction_count > 0) {
+        const flowParts = [];
+        if (env.outflow_amount > 0) flowParts.push(`${fmt(env.outflow_amount)} out`);
+        if (env.inflow_amount > 0) flowParts.push(`${fmt(env.inflow_amount)} in`);
+        const txWord = env.transaction_count === 1 ? '1 transaction' : `${env.transaction_count} transactions`;
+        spentTooltip =
+          flowParts.length > 0
+            ? `${txWord} (${flowParts.join(' / ')}) — click to view`
+            : `${txWord} — click to view`;
+      }
+      const spentContent = hasOffsetFlows
+        ? `<span class="spent-flow spent-flow-in">+${fmt(env.inflow_amount)}</span><span class="spent-net">${fmt(0)}</span><span class="spent-flow spent-flow-out">-${fmt(env.outflow_amount)}</span>`
+        : fmt(-env.spent_amount);
+
       rows.push(`
         <tr class="bt-cat ${active ? 'active' : ''}" data-env-id="${env.id}">
           <td class="bt-cat-name-cell">
@@ -784,10 +887,10 @@ function renderBudget() {
             </div>
           </td>
           <td class="bt-amount bt-budget-cell num ${env.assigned_amount === 0 ? 'zero' : ''}" data-action="edit-budget" data-env-id="${env.id}">${fmt(env.assigned_amount)}</td>
-          <td class="bt-amount bt-spent-cell num ${env.spent_amount === 0 ? 'zero' : ''}">
-            <button type="button" class="bt-spent-link" data-action="show-category-tx" title="Show transactions">${fmt(-env.spent_amount)}</button>
+          <td class="bt-amount bt-col-spent bt-spent-cell num ${spentDimmed ? 'zero' : ''}">
+            <button type="button" class="bt-spent-link ${hasOffsetFlows ? 'has-flows' : ''}" data-action="show-category-tx" title="${escapeHtml(spentTooltip)}">${spentContent}</button>
           </td>
-          <td class="bt-amount"><span class="bal num ${balanceClass(env.remaining_amount)}">${fmt(env.remaining_amount)}</span></td>
+          <td class="bt-amount"><span class="bal num ${balanceClass(env.remaining_amount)}" title="${escapeHtml(carryHint)}">${fmt(env.remaining_amount)}</span></td>
         </tr>
       `);
     }
@@ -875,11 +978,12 @@ async function finishBudgetEdit(session, raw, move) {
   if (nextId !== null) startBudgetEdit(nextId);
 }
 
-/* ---------- Inline "Available funds" editing ---------- */
+/* ---------- Inline planned/manual income editing ---------- */
 function startAvailableFundsEdit() {
   if (!state.dashboard || els.availableFunds.querySelector('input')) return;
-  const current = state.dashboard.summary.allocated_income;
-  els.availableFunds.innerHTML = `<input class="bt-budget-input summary-inline-input" inputmode="decimal" value="${centsToInput(current)}" />`;
+  const currentManual = state.dashboard.summary.manual_income;
+  const displayTotal = state.dashboard.summary.allocated_income;
+  els.availableFunds.innerHTML = `<input class="bt-budget-input summary-inline-input" inputmode="decimal" value="${centsToInput(currentManual)}" />`;
   const input = els.availableFunds.querySelector('input');
   let done = false;
 
@@ -887,13 +991,13 @@ function startAvailableFundsEdit() {
     if (done) return;
     done = true;
     const cents = parseMoneyToCents(input.value, { allowEmpty: true });
-    els.availableFunds.textContent = fmt(current);
+    els.availableFunds.textContent = fmt(displayTotal);
     if (!save) return;
     if (cents === null) {
       showToast('Enter a valid non-negative amount.', 'error');
       return;
     }
-    if (cents === current) return;
+    if (cents === currentManual) return;
     try {
       await apiFetch(`/api/periods/${state.dashboard.period.id}`, {
         method: 'PATCH',
@@ -922,17 +1026,33 @@ function startAvailableFundsEdit() {
 
 /* ---------- Account / register view ---------- */
 function renderAccount() {
-  const { transactions, envelopes, summary, account, period } = state.dashboard;
+  const { transactions, envelopes, summary, account, accounts = [], period } = state.dashboard;
 
   renderPeriodNavLabels();
-  els.accountTitle.textContent = account.name || 'Bank account';
-  els.accountBalance.textContent = fmt(account.balance);
-  els.accountBalance.classList.toggle('negative', account.balance < 0);
+
+  const selectedAcct =
+    state.selectedAccountId !== 'all'
+      ? accounts.find((a) => a.id === state.selectedAccountId) ?? null
+      : null;
+
+  const acctTx = selectedAcct
+    ? transactions.filter((t) => t.account_id === selectedAcct.id)
+    : transactions;
+
+  const displayTitle = selectedAcct ? selectedAcct.name : accounts.length > 1 ? 'All accounts' : account.name || 'Bank account';
+  const displayBalance = selectedAcct ? selectedAcct.balance : account.balance;
+  const openingBalance = selectedAcct ? selectedAcct.opening_balance : account.opening_balance ?? 0;
+  const showAccountBadge = !selectedAcct && accounts.length > 1;
+
+  els.accountTitle.textContent = displayTitle;
+  els.accountBalance.textContent = fmt(displayBalance);
+  els.accountBalance.classList.toggle('negative', displayBalance < 0);
 
   // Filter chips
   els.filterAllBtn.classList.toggle('active', state.txFilter === 'all');
   els.filterUncategorizedBtn.classList.toggle('active', state.txFilter === 'uncategorized');
-  els.uncatChipCount.textContent = String(summary.uncategorized_count);
+  const uncatInView = acctTx.filter((t) => t.envelope_id === null).length;
+  els.uncatChipCount.textContent = String(uncatInView);
 
   const filterEnv =
     state.txFilter === 'envelope' ? findEnvelope(state.selectedEnvelopeFilterId) : null;
@@ -945,21 +1065,21 @@ function renderAccount() {
 
   // Running balances (ascending through the period from the opening balance)
   const balances = new Map();
-  let running = account.opening_balance ?? 0;
-  for (let i = transactions.length - 1; i >= 0; i -= 1) {
-    running += transactions[i].amount;
-    balances.set(transactions[i].id, running);
+  let running = openingBalance;
+  for (let i = acctTx.length - 1; i >= 0; i -= 1) {
+    running += acctTx[i].amount;
+    balances.set(acctTx[i].id, running);
   }
 
   const envById = new Map(envelopes.map((e) => [e.id, e]));
   const query = state.searchQuery.trim().toLowerCase();
 
-  const filtered = transactions.filter((tx) => {
+  const filtered = acctTx.filter((tx) => {
     if (state.txFilter === 'uncategorized' && tx.envelope_id !== null) return false;
     if (state.txFilter === 'envelope' && tx.envelope_id !== state.selectedEnvelopeFilterId) return false;
     if (query) {
       const envName = tx.envelope_id ? envById.get(tx.envelope_id)?.name || '' : '';
-      const hay = `${fmtDate(tx.date)} ${tx.date} ${tx.payee} ${tx.notes} ${envName}`.toLowerCase();
+      const hay = `${fmtDate(tx.date)} ${tx.date} ${tx.payee} ${tx.notes} ${tx.account_name || ''} ${envName}`.toLowerCase();
       if (!hay.includes(query)) return false;
     }
     return true;
@@ -969,7 +1089,7 @@ function renderAccount() {
     els.txTbody.innerHTML = '';
     els.txEmpty.hidden = false;
     els.txEmpty.innerHTML =
-      transactions.length === 0
+      acctTx.length === 0
         ? `No transactions between ${escapeHtml(fmtRange(period.start_date, period.end_date))}. Click <strong>Bank Sync</strong> to pull transactions from Actual Budget.`
         : 'No transactions match this filter.';
     return;
@@ -983,10 +1103,14 @@ function renderAccount() {
       const payment = tx.amount < 0 ? fmt(-tx.amount) : '';
       const deposit = tx.amount > 0 ? fmt(tx.amount) : '';
       const bal = balances.get(tx.id) ?? 0;
+      const acctTag =
+        showAccountBadge && tx.account_name
+          ? `<span class="acct-badge">${escapeHtml(tx.account_name)}</span>`
+          : '';
       return `
         <tr data-tx-id="${escapeHtml(tx.id)}">
           <td class="rc-date">${escapeHtml(fmtDate(tx.date))}</td>
-          <td class="rc-payee ${isStarting ? 'payee-starting' : ''}" title="${escapeHtml(tx.payee)}">${escapeHtml(tx.payee || '')}</td>
+          <td class="rc-payee ${isStarting ? 'payee-starting' : ''}" title="${escapeHtml(tx.payee)}">${escapeHtml(tx.payee || '')}${acctTag}</td>
           <td class="rc-notes" title="${escapeHtml(tx.notes)}">${escapeHtml(tx.notes || '')}</td>
           <td class="rc-category rc-category-cell">
             <button type="button" class="cat-cell-btn ${env ? '' : 'uncategorized'}" data-action="pick-category" data-tx-id="${escapeHtml(tx.id)}">
@@ -1017,7 +1141,7 @@ function openCategoryPicker(anchor, txId) {
 
   els.catPicker.hidden = false;
   const rect = anchor.getBoundingClientRect();
-  const width = Math.max(260, rect.width);
+  const width = Math.max(310, rect.width);
   const height = 340;
   let left = Math.min(rect.left, window.innerWidth - width - 8);
   let top = rect.bottom + 2;
@@ -1069,8 +1193,14 @@ function renderPickerList(query, currentEnvelopeId = undefined) {
     html.push(`<div class="cp-group">${escapeHtml(group.name)}</div>`);
     for (const env of matching) {
       items.push({ id: env.id });
+      const balHtml = env.is_income
+        ? ''
+        : `<span class="cp-item-bal num ${balanceClass(env.remaining_amount)}">${fmt(env.remaining_amount)}</span>`;
+      const tooltip = env.is_income
+        ? env.name
+        : `${env.name} — ${fmt(env.remaining_amount)} left`;
       html.push(
-        `<div class="cp-item ${selectedId === env.id ? 'selected' : ''}" data-idx="${items.length - 1}" title="${escapeHtml(env.name)}">${escapeHtml(env.name)}</div>`,
+        `<div class="cp-item ${selectedId === env.id ? 'selected' : ''}" data-idx="${items.length - 1}" title="${escapeHtml(tooltip)}"><span class="cp-item-name">${escapeHtml(env.name)}</span>${balHtml}</div>`,
       );
     }
   }
@@ -1286,30 +1416,6 @@ async function handleSyncBank() {
   }
 }
 
-async function handleImportActualCategories() {
-  if (state.importingCategories || state.selectedPeriodId === null) return;
-  state.importingCategories = true;
-  els.importCategoriesBtn.disabled = true;
-
-  try {
-    const res = await apiFetch(`/api/periods/${state.selectedPeriodId}/import-categories`, { method: 'POST' });
-    await loadDashboard(state.selectedPeriodId);
-    if (res.envelopesCreatedCount === 0 && res.autoCategorizedCount === 0) {
-      showToast('Categories are already up to date with Actual.', 'info');
-    } else {
-      showToast(
-        `Added ${res.envelopesCreatedCount} categories and auto-categorized ${res.autoCategorizedCount} transactions.`,
-        'success',
-      );
-    }
-  } catch (err) {
-    showToast(`Import failed: ${err.message}`, 'error', 6000);
-  } finally {
-    state.importingCategories = false;
-    els.importCategoriesBtn.disabled = false;
-  }
-}
-
 async function selectPeriod(id) {
   if (!Number.isFinite(id)) return;
   state.selectedPeriodId = id;
@@ -1332,12 +1438,28 @@ window.addEventListener('hashchange', applyHash);
 
 document.querySelectorAll('[data-nav="account"]').forEach((link) => {
   link.addEventListener('click', () => {
+    state.selectedAccountId = 'all';
     state.txFilter = 'all';
     state.selectedEnvelopeFilterId = null;
     state.searchQuery = '';
     els.txSearch.value = '';
     if (location.hash === '#account') renderAll();
   });
+});
+
+els.sbAccountList.addEventListener('click', (e) => {
+  const link = e.target.closest('[data-account-id]');
+  if (!link) return;
+  state.selectedAccountId = link.dataset.accountId;
+  state.txFilter = 'all';
+  state.selectedEnvelopeFilterId = null;
+  state.searchQuery = '';
+  els.txSearch.value = '';
+  if (location.hash === '#account') renderAll();
+});
+
+els.sbUncatItem.addEventListener('click', () => {
+  state.selectedAccountId = 'all';
 });
 
 els.themeToggleBtn.addEventListener('click', () => {
@@ -1417,12 +1539,22 @@ document.addEventListener('mousedown', (e) => {
 });
 
 els.editPeriodBtn.addEventListener('click', () => openPeriodModal('edit', 'end'));
+els.copyPrevBudgetBtn.addEventListener('click', async () => {
+  if (state.selectedPeriodId === null) return;
+  try {
+    const res = await apiFetch(`/api/periods/${state.selectedPeriodId}/copy-previous-budget`, {
+      method: 'POST',
+    });
+    await loadDashboard(state.selectedPeriodId);
+    showToast(`Copied budgeted amounts for ${res.updatedCount} categories from previous period.`, 'success');
+  } catch (err) {
+    showToast(err.message, 'error');
+  }
+});
 els.agendaEditDatesBtn.addEventListener('click', () => openPeriodModal('edit', 'end'));
 els.periodStart.addEventListener('input', updateLinkAdjacentPreview);
 els.periodEnd.addEventListener('input', updateLinkAdjacentPreview);
 els.linkAdjacentCheck.addEventListener('change', updateLinkAdjacentPreview);
-els.newPeriodBtn.addEventListener('click', () => openPeriodModal('create'));
-els.importCategoriesBtn.addEventListener('click', handleImportActualCategories);
 els.uncatNotice.addEventListener('click', () => navigate('uncategorized'));
 els.availableFunds.addEventListener('click', startAvailableFundsEdit);
 els.addGroupBtn.addEventListener('click', () => openEnvelopeModal(null));
@@ -1464,6 +1596,7 @@ els.budgetTbody.addEventListener('click', (e) => {
   } else if (action === 'edit-budget' && catRow) {
     if (!actionEl.classList.contains('editing')) startBudgetEdit(Number(catRow.dataset.envId));
   } else if (action === 'show-category-tx' && catRow) {
+    state.selectedAccountId = 'all';
     state.txFilter = 'envelope';
     state.selectedEnvelopeFilterId = Number(catRow.dataset.envId);
     state.searchQuery = '';
