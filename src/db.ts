@@ -1,0 +1,146 @@
+import Database from 'better-sqlite3';
+
+export interface Period {
+  id: number;
+  name: string;
+  period_key: string | null; // YYYY-MM for paycheck-month agenda periods
+  start_date: string;
+  end_date: string;
+  allocated_income: number; // integer cents
+}
+
+export interface Envelope {
+  id: number;
+  period_id: number;
+  name: string;
+  group_name: string;
+  sort_order: number;
+  assigned_amount: number; // integer cents
+}
+
+export interface Transaction {
+  id: string; // Actual Budget transaction ID
+  imported_id: string | null;
+  period_id: number | null;
+  envelope_id: number | null;
+  date: string; // ISO YYYY-MM-DD
+  payee: string;
+  notes: string;
+  amount: number; // integer cents
+  actual_category: string | null;
+}
+
+export interface CachedActualCategory {
+  id: string;
+  name: string;
+  group_name: string;
+  default_assigned: number;
+  sort_order: number;
+}
+
+export function openDatabase(dbPath: string): Database.Database {
+  const db = new Database(dbPath);
+
+  db.pragma('journal_mode = WAL');
+  db.pragma('foreign_keys = ON');
+
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS periods (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL,
+      period_key TEXT,
+      start_date TEXT NOT NULL,
+      end_date TEXT NOT NULL,
+      allocated_income INTEGER NOT NULL DEFAULT 0
+    );
+
+    CREATE TABLE IF NOT EXISTS envelopes (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      period_id INTEGER NOT NULL,
+      name TEXT NOT NULL,
+      group_name TEXT NOT NULL DEFAULT '',
+      sort_order INTEGER NOT NULL DEFAULT 0,
+      assigned_amount INTEGER NOT NULL DEFAULT 0,
+      FOREIGN KEY (period_id) REFERENCES periods(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS transactions (
+      id TEXT PRIMARY KEY,
+      imported_id TEXT UNIQUE,
+      period_id INTEGER,
+      envelope_id INTEGER,
+      date TEXT NOT NULL,
+      payee TEXT NOT NULL DEFAULT '',
+      notes TEXT NOT NULL DEFAULT '',
+      amount INTEGER NOT NULL,
+      actual_category TEXT,
+      FOREIGN KEY (period_id) REFERENCES periods(id) ON DELETE SET NULL,
+      FOREIGN KEY (envelope_id) REFERENCES envelopes(id) ON DELETE SET NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS actual_categories (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      group_name TEXT NOT NULL DEFAULT '',
+      default_assigned INTEGER NOT NULL DEFAULT 0,
+      sort_order INTEGER NOT NULL DEFAULT 0
+    );
+
+    CREATE TABLE IF NOT EXISTS app_meta (
+      key TEXT PRIMARY KEY,
+      value TEXT
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_envelopes_period_id ON envelopes(period_id);
+    CREATE INDEX IF NOT EXISTS idx_transactions_period_id ON transactions(period_id);
+    CREATE INDEX IF NOT EXISTS idx_transactions_envelope_id ON transactions(envelope_id);
+    CREATE INDEX IF NOT EXISTS idx_transactions_date ON transactions(date);
+  `);
+
+  // Safe migrations for existing databases
+  const periodColumns = db.pragma('table_info(periods)') as Array<{ name: string }>;
+  if (!periodColumns.some((c) => c.name === 'period_key')) {
+    db.exec('ALTER TABLE periods ADD COLUMN period_key TEXT');
+  }
+  db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_periods_period_key ON periods(period_key)');
+
+  const txColumns = db.pragma('table_info(transactions)') as Array<{ name: string }>;
+  if (!txColumns.some((c) => c.name === 'actual_category')) {
+    db.exec('ALTER TABLE transactions ADD COLUMN actual_category TEXT');
+  }
+
+  const envColumns = db.pragma('table_info(envelopes)') as Array<{ name: string }>;
+  if (!envColumns.some((c) => c.name === 'group_name')) {
+    db.exec("ALTER TABLE envelopes ADD COLUMN group_name TEXT NOT NULL DEFAULT ''");
+  }
+  if (!envColumns.some((c) => c.name === 'sort_order')) {
+    db.exec('ALTER TABLE envelopes ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0');
+  }
+
+  // Backfill group_name and sort_order from cached actual_categories for existing envelopes
+  db.exec(`
+    UPDATE envelopes
+    SET
+      group_name = (
+        SELECT ac.group_name
+        FROM actual_categories ac
+        WHERE LOWER(TRIM(ac.name)) = LOWER(TRIM(envelopes.name))
+        LIMIT 1
+      ),
+      sort_order = COALESCE((
+        SELECT ac.sort_order
+        FROM actual_categories ac
+        WHERE LOWER(TRIM(ac.name)) = LOWER(TRIM(envelopes.name))
+        LIMIT 1
+      ), sort_order)
+    WHERE group_name = ''
+      AND EXISTS (
+        SELECT 1
+        FROM actual_categories ac
+        WHERE LOWER(TRIM(ac.name)) = LOWER(TRIM(envelopes.name))
+          AND ac.group_name <> ''
+      );
+  `);
+
+  return db;
+}

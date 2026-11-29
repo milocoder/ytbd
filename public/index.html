@@ -1,0 +1,470 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Paycheck Envelopes</title>
+    <script>
+      (function () {
+        var saved = localStorage.getItem('ytbd-theme');
+        document.documentElement.setAttribute('data-theme', saved === 'light' ? 'light' : 'dark');
+        if (localStorage.getItem('ytbd-privacy') === '1') {
+          document.documentElement.classList.add('privacy');
+        }
+      })();
+    </script>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <!-- SVG icon sprite -->
+    <svg width="0" height="0" style="position: absolute" aria-hidden="true">
+      <symbol id="i-wallet" viewBox="0 0 20 20">
+        <path fill="currentColor" d="M3 4.5A2.5 2.5 0 0 1 5.5 2h9A1.5 1.5 0 0 1 16 3.5V5h.5A1.5 1.5 0 0 1 18 6.5v9a2.5 2.5 0 0 1-2.5 2.5h-10A2.5 2.5 0 0 1 3 15.5v-11ZM5.5 4a.5.5 0 0 0 0 1H14V4H5.5ZM5 7v8.5a.5.5 0 0 0 .5.5h10a.5.5 0 0 0 .5-.5V13h-2.5a2 2 0 1 1 0-4H16V7H5Zm11 4h-2.5a.25.25 0 1 0 0 .5H16V11Z" />
+      </symbol>
+      <symbol id="i-list" viewBox="0 0 20 20">
+        <path fill="currentColor" d="M3 4h2v2H3V4Zm4 .25h10v1.5H7v-1.5ZM3 9h2v2H3V9Zm4 .25h10v1.5H7v-1.5ZM3 14h2v2H3v-2Zm4 .25h10v1.5H7v-1.5Z" />
+      </symbol>
+      <symbol id="i-refresh" viewBox="0 0 20 20">
+        <path fill="currentColor" d="M10 3a7 7 0 0 1 6.32 4H14v2h5V4h-2v1.76A9 9 0 0 0 1 10h2a7 7 0 0 1 7-7Zm7 7a7 7 0 0 1-13.32 3H6v-2H1v5h2v-1.76A9 9 0 0 0 19 10h-2Z" />
+      </symbol>
+      <symbol id="i-chevron-down" viewBox="0 0 20 20">
+        <path fill="currentColor" d="M5.3 7.3a1 1 0 0 1 1.4 0L10 10.58l3.3-3.3a1 1 0 1 1 1.4 1.42l-4 4a1 1 0 0 1-1.4 0l-4-4a1 1 0 0 1 0-1.42Z" />
+      </symbol>
+      <symbol id="i-chevron-left" viewBox="0 0 20 20">
+        <path fill="currentColor" d="M12.7 5.3a1 1 0 0 1 0 1.4L9.42 10l3.3 3.3a1 1 0 1 1-1.42 1.4l-4-4a1 1 0 0 1 0-1.4l4-4a1 1 0 0 1 1.42 0Z" />
+      </symbol>
+      <symbol id="i-chevron-right" viewBox="0 0 20 20">
+        <path fill="currentColor" d="M7.3 14.7a1 1 0 0 1 0-1.4L10.58 10l-3.3-3.3a1 1 0 1 1 1.42-1.4l4 4a1 1 0 0 1 0 1.4l-4 4a1 1 0 0 1-1.42 0Z" />
+      </symbol>
+      <symbol id="i-search" viewBox="0 0 20 20">
+        <path fill="currentColor" d="M8.5 2a6.5 6.5 0 0 1 5.2 10.4l4 4-1.4 1.4-4-4A6.5 6.5 0 1 1 8.5 2Zm0 2a4.5 4.5 0 1 0 0 9 4.5 4.5 0 0 0 0-9Z" />
+      </symbol>
+      <symbol id="i-plus" viewBox="0 0 20 20">
+        <path fill="currentColor" d="M9 4h2v5h5v2h-5v5H9v-5H4V9h5V4Z" />
+      </symbol>
+      <symbol id="i-pencil" viewBox="0 0 20 20">
+        <path fill="currentColor" d="M13.6 2.6a2 2 0 0 1 2.8 0l1 1a2 2 0 0 1 0 2.8L7.2 16.6 3 17l.4-4.2L13.6 2.6Zm1.4 1.4-1.3 1.3 1 1L16 5l-1-1Zm-2.7 2.7L5.3 13.7l-.1 1.1 1.1-.1 7-7-1-1Z" />
+      </symbol>
+      <symbol id="i-eye" viewBox="0 0 20 20">
+        <path fill="currentColor" d="M10 4c4.2 0 7.3 2.9 8.6 6-1.3 3.1-4.4 6-8.6 6s-7.3-2.9-8.6-6C2.7 6.9 5.8 4 10 4Zm0 2c-2.9 0-5.2 1.8-6.4 4 1.2 2.2 3.5 4 6.4 4s5.2-1.8 6.4-4C15.2 7.8 12.9 6 10 6Zm0 1.5a2.5 2.5 0 1 1 0 5 2.5 2.5 0 0 1 0-5Z" />
+      </symbol>
+      <symbol id="i-sun" viewBox="0 0 20 20">
+        <path fill="currentColor" d="M9 1h2v3H9V1Zm0 15h2v3H9v-3ZM1 9h3v2H1V9Zm15 0h3v2h-3V9ZM3.5 4.9l1.4-1.4 2.1 2.1L5.6 7 3.5 4.9Zm9.5 9.5 1.4-1.4 2.1 2.1-1.4 1.4-2.1-2.1Zm0-8.8 2.1-2.1 1.4 1.4L14.4 7 13 5.6ZM3.5 15.1l2.1-2.1L7 14.4l-2.1 2.1-1.4-1.4ZM10 6a4 4 0 1 1 0 8 4 4 0 0 1 0-8Z" />
+      </symbol>
+      <symbol id="i-moon" viewBox="0 0 20 20">
+        <path fill="currentColor" d="M8.2 2.2a6.5 6.5 0 0 0 9.6 9.6A8 8 0 1 1 8.2 2.2Z" />
+      </symbol>
+      <symbol id="i-calendar" viewBox="0 0 20 20">
+        <path fill="currentColor" d="M6 1h2v2h4V1h2v2h2.5A1.5 1.5 0 0 1 18 4.5v12a1.5 1.5 0 0 1-1.5 1.5h-13A1.5 1.5 0 0 1 2 16.5v-12A1.5 1.5 0 0 1 3.5 3H6V1ZM4 8v8h12V8H4Z" />
+      </symbol>
+      <symbol id="i-close" viewBox="0 0 20 20">
+        <path fill="currentColor" d="M5.7 4.3 10 8.6l4.3-4.3 1.4 1.4-4.3 4.3 4.3 4.3-1.4 1.4-4.3-4.3-4.3 4.3-1.4-1.4L8.6 10 4.3 5.7l1.4-1.4Z" />
+      </symbol>
+      <symbol id="i-alert" viewBox="0 0 20 20">
+        <path fill="currentColor" d="M10 2a8 8 0 1 1 0 16 8 8 0 0 1 0-16Zm-1 4v5h2V6H9Zm0 6v2h2v-2H9Z" />
+      </symbol>
+    </svg>
+
+    <div class="app">
+      <!-- ===== Sidebar ===== -->
+      <aside class="sidebar">
+        <div class="sidebar-budget-name">
+          <span>Paycheck Envelopes</span>
+        </div>
+
+        <nav class="sidebar-nav">
+          <a href="#budget" class="nav-item" data-nav="budget">
+            <svg class="nav-icon"><use href="#i-wallet" /></svg>
+            <span>Budget</span>
+          </a>
+          <a href="#account" class="nav-item nav-mobile-only" data-nav="account">
+            <svg class="nav-icon"><use href="#i-list" /></svg>
+            <span>Transactions</span>
+          </a>
+        </nav>
+
+        <div class="sidebar-divider"></div>
+
+        <div class="sidebar-accounts">
+          <a href="#account" class="acct-item acct-item-all" data-nav="account">
+            <span class="acct-name">All accounts</span>
+            <span class="acct-balance num" id="sb-all-balance">0.00</span>
+          </a>
+          <div class="acct-section-label">
+            <span>On budget</span>
+          </div>
+          <a href="#account" class="acct-item" data-nav="account">
+            <span class="acct-dot"></span>
+            <span class="acct-name" id="sb-account-name">Bank account</span>
+            <span class="acct-balance num" id="sb-account-balance">0.00</span>
+          </a>
+          <a href="#uncategorized" class="acct-item acct-item-uncat" data-nav="uncategorized" id="sb-uncat-item" hidden>
+            <span class="acct-name">Uncategorized</span>
+            <span class="acct-count num" id="sb-uncat-count">0</span>
+          </a>
+        </div>
+
+        <div class="sidebar-spacer"></div>
+
+        <div class="sidebar-footer">
+          <div class="sidebar-sync-status" id="sb-last-synced">Not synced yet</div>
+        </div>
+      </aside>
+
+      <!-- ===== Main ===== -->
+      <div class="main">
+        <header class="titlebar">
+          <div class="titlebar-left" id="titlebar-title"></div>
+          <div class="titlebar-right">
+            <button type="button" class="tb-btn" id="sync-btn" title="Sync bank via Actual Budget">
+              <svg class="tb-icon" id="sync-icon"><use href="#i-refresh" /></svg>
+              <span id="sync-btn-label">Sync Bank</span>
+            </button>
+            <button type="button" class="tb-btn tb-icon-only" id="privacy-btn" title="Toggle privacy mode">
+              <svg class="tb-icon"><use href="#i-eye" /></svg>
+            </button>
+            <button type="button" class="tb-btn tb-icon-only" id="theme-toggle-btn" title="Toggle light/dark theme">
+              <svg class="tb-icon"><use id="theme-icon-use" href="#i-sun" /></svg>
+            </button>
+          </div>
+        </header>
+
+        <div class="view-container">
+          <!-- Empty state -->
+          <section id="empty-state" class="empty-state" hidden>
+            <h2>Create your first paycheck period</h2>
+            <p>
+              Pick custom start and end dates (e.g. <strong>25 Nov</strong> to <strong>24 Dec</strong>).
+              Your Actual Budget categories, budgeted amounts and categorized transactions are preloaded
+              automatically when you sync.
+            </p>
+            <div class="empty-actions">
+              <button type="button" id="empty-create-period-btn" class="btn btn-primary">Create period</button>
+              <button type="button" id="empty-sync-btn" class="btn">Sync from Actual</button>
+            </div>
+          </section>
+
+          <!-- ===== Budget view ===== -->
+          <section id="view-budget" class="view" hidden>
+            <div class="budget-top">
+              <div class="budget-top-left">
+                <div class="period-nav">
+                  <button type="button" class="icon-btn" id="period-prev-btn" title="Previous period (‹)">
+                    <svg><use href="#i-chevron-left" /></svg>
+                  </button>
+                  <button type="button" class="period-title-btn" id="period-picker-btn" title="Jump to any month/year">
+                    <span id="period-title-text">Period</span>
+                    <svg class="period-title-caret"><use href="#i-chevron-down" /></svg>
+                  </button>
+                  <button type="button" class="icon-btn" id="period-next-btn" title="Next period (›)">
+                    <svg><use href="#i-chevron-right" /></svg>
+                  </button>
+                  <button type="button" class="today-pill" id="period-today-btn" hidden>Today</button>
+                </div>
+                <div class="period-dates" id="period-dates"></div>
+                <div class="month-strip" id="month-strip" role="tablist" aria-label="Nearby periods"></div>
+                <div class="period-actions">
+                  <button type="button" class="link-btn" id="edit-period-btn">
+                    <svg><use href="#i-pencil" /></svg> Edit dates
+                  </button>
+                  <button type="button" class="link-btn" id="new-period-btn">
+                    <svg><use href="#i-plus" /></svg> Custom period
+                  </button>
+                  <button type="button" class="link-btn" id="import-categories-btn" title="Import missing categories from Actual and auto-categorize">
+                    <svg><use href="#i-refresh" /></svg> Import categories
+                  </button>
+                </div>
+                <button type="button" class="uncat-notice" id="uncat-notice" hidden>
+                  <svg><use href="#i-alert" /></svg>
+                  <span id="uncat-notice-text"></span>
+                </button>
+              </div>
+
+              <div class="budget-top-widgets">
+                <!-- Agenda calendar widget block -->
+                <div class="agenda-widget" aria-label="Paycheck period agenda">
+                  <div class="agenda-header">
+                    <button type="button" class="agenda-header-title" id="agenda-edit-dates-btn" title="Click to adjust this period's start/end dates">
+                      <svg><use href="#i-calendar" /></svg>
+                      <span id="agenda-span-label">25 Nov – 24 Dec</span>
+                    </button>
+                    <div class="agenda-header-nav">
+                      <button type="button" class="icon-btn agenda-nav-btn" id="agenda-prev-btn" title="Previous period">
+                        <svg><use href="#i-chevron-left" /></svg>
+                      </button>
+                      <button type="button" class="icon-btn agenda-nav-btn" id="agenda-next-btn" title="Next period">
+                        <svg><use href="#i-chevron-right" /></svg>
+                      </button>
+                    </div>
+                  </div>
+                  <div class="agenda-weekdays">
+                    <span>Mo</span><span>Tu</span><span>We</span><span>Th</span><span>Fr</span><span>Sa</span><span>Su</span>
+                  </div>
+                  <div class="agenda-grid" id="agenda-grid"></div>
+                </div>
+
+                <!-- Actual-style summary box -->
+                <div class="budget-summary-wrap">
+                  <div class="month-title" id="month-title">Period</div>
+                  <div class="budget-summary">
+                    <div class="summary-lines">
+                      <div class="summary-line">
+                        <button type="button" class="summary-amount num editable-amount" id="available-funds" title="Click to edit available funds"></button>
+                        <span class="summary-label">Available funds</span>
+                      </div>
+                      <div class="summary-line">
+                        <span class="summary-amount num" id="summary-budgeted"></span>
+                        <span class="summary-label">Budgeted</span>
+                      </div>
+                      <div class="summary-line">
+                        <span class="summary-amount num" id="summary-spent"></span>
+                        <span class="summary-label">Spent</span>
+                      </div>
+                      <button type="button" class="link-btn small" id="use-inflows-btn" hidden></button>
+                    </div>
+                    <div class="summary-divider"></div>
+                    <div class="to-budget">
+                      <div class="to-budget-label" id="to-budget-label">To Budget</div>
+                      <div class="to-budget-amount num" id="to-budget-amount">0.00</div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="budget-table-wrap">
+              <table class="budget-table">
+                <colgroup>
+                  <col class="col-cat" />
+                  <col class="col-amt" />
+                  <col class="col-amt" />
+                  <col class="col-amt" />
+                </colgroup>
+                <thead>
+                  <tr>
+                    <th class="bt-head-cat">
+                      <div class="bt-head-cat-inner">
+                        <span>Category</span>
+                        <button type="button" class="link-btn small" id="add-group-btn">
+                          <svg><use href="#i-plus" /></svg> Category
+                        </button>
+                      </div>
+                    </th>
+                    <th class="bt-head-amt">
+                      <div class="bt-head-label">Budgeted</div>
+                      <div class="bt-head-total num" id="total-budgeted">0.00</div>
+                    </th>
+                    <th class="bt-head-amt">
+                      <div class="bt-head-label">Spent</div>
+                      <div class="bt-head-total num" id="total-spent">0.00</div>
+                    </th>
+                    <th class="bt-head-amt">
+                      <div class="bt-head-label">Balance</div>
+                      <div class="bt-head-total num" id="total-balance">0.00</div>
+                    </th>
+                  </tr>
+                </thead>
+                <tbody id="budget-tbody"></tbody>
+              </table>
+              <div id="budget-empty" class="table-empty" hidden>
+                No categories yet. Click <strong>Import categories</strong> or <strong>Sync Bank</strong> to load
+                your Actual Budget categories.
+              </div>
+            </div>
+          </section>
+
+          <!-- ===== Account / transactions view ===== -->
+          <section id="view-account" class="view" hidden>
+            <div class="account-header">
+              <h1 class="account-title" id="account-title">Bank account</h1>
+              <div class="account-balance num" id="account-balance">0.00</div>
+
+              <div class="account-toolbar">
+                <div class="account-toolbar-left">
+                  <button type="button" class="tool-btn" id="account-sync-btn">
+                    <svg><use href="#i-refresh" /></svg> Bank Sync
+                  </button>
+                  <div class="account-period-nav">
+                    <button type="button" class="icon-btn" id="account-prev-btn" title="Previous period">
+                      <svg><use href="#i-chevron-left" /></svg>
+                    </button>
+                    <button type="button" class="tool-btn" id="account-period-picker-btn" title="Jump to any month/year">
+                      <svg><use href="#i-calendar" /></svg>
+                      <span id="account-period-label">Period</span>
+                      <svg><use href="#i-chevron-down" /></svg>
+                    </button>
+                    <button type="button" class="icon-btn" id="account-next-btn" title="Next period">
+                      <svg><use href="#i-chevron-right" /></svg>
+                    </button>
+                  </div>
+                  <div class="filter-chips">
+                    <button type="button" class="chip active" id="filter-all-btn">All</button>
+                    <button type="button" class="chip" id="filter-uncategorized-btn">
+                      Uncategorized <span class="chip-count" id="uncat-chip-count">0</span>
+                    </button>
+                    <button type="button" class="chip chip-category" id="filter-envelope-chip" hidden></button>
+                  </div>
+                </div>
+                <div class="account-toolbar-right">
+                  <div class="search-box">
+                    <svg><use href="#i-search" /></svg>
+                    <input type="search" id="tx-search" placeholder="Search" autocomplete="off" />
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="register-wrap">
+              <table class="register">
+                <thead>
+                  <tr>
+                    <th class="rc-date">Date</th>
+                    <th class="rc-payee">Payee</th>
+                    <th class="rc-notes">Notes</th>
+                    <th class="rc-category">Category</th>
+                    <th class="rc-amt">Payment</th>
+                    <th class="rc-amt">Deposit</th>
+                    <th class="rc-amt rc-balance">Balance</th>
+                  </tr>
+                </thead>
+                <tbody id="tx-tbody"></tbody>
+              </table>
+              <div id="tx-empty" class="table-empty" hidden>
+                No transactions. Click <strong>Bank Sync</strong> to pull transactions from Actual Budget.
+              </div>
+            </div>
+          </section>
+        </div>
+      </div>
+    </div>
+
+    <!-- Month/year agenda picker popover -->
+    <div class="month-picker" id="month-picker" hidden>
+      <div class="mp-year-bar">
+        <button type="button" class="icon-btn" id="mp-prev-year" aria-label="Previous year">
+          <svg><use href="#i-chevron-left" /></svg>
+        </button>
+        <span class="mp-year-label num" id="mp-year-label">2026</span>
+        <button type="button" class="icon-btn" id="mp-next-year" aria-label="Next year">
+          <svg><use href="#i-chevron-right" /></svg>
+        </button>
+      </div>
+      <div class="mp-grid" id="mp-grid"></div>
+      <div class="mp-footer">
+        <span class="mp-hint">Paycheck periods run 25th → 24th</span>
+        <button type="button" class="link-btn small" id="mp-today-btn">Current</button>
+      </div>
+    </div>
+
+    <!-- Category picker popover -->
+    <div class="cat-picker" id="cat-picker" hidden>
+      <input type="text" class="cat-picker-input" id="cat-picker-input" placeholder="Category" autocomplete="off" />
+      <div class="cat-picker-list" id="cat-picker-list" role="listbox"></div>
+    </div>
+
+    <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+    <!-- Period modal -->
+    <dialog id="period-modal" class="modal">
+      <form id="period-form" class="modal-content" autocomplete="off">
+        <div class="modal-header">
+          <h3 id="period-modal-title">New period</h3>
+          <button type="button" class="icon-btn" id="close-period-modal" aria-label="Close">
+            <svg><use href="#i-close" /></svg>
+          </button>
+        </div>
+
+        <input type="hidden" id="period-form-id" />
+
+        <div class="field">
+          <label for="period-name">Name</label>
+          <input type="text" id="period-name" class="input" placeholder="e.g. December paycheck" required />
+        </div>
+
+        <div class="field-row">
+          <div class="field">
+            <label for="period-start">Start date</label>
+            <input type="date" id="period-start" class="input" required />
+          </div>
+          <div class="field">
+            <label for="period-end">End date</label>
+            <input type="date" id="period-end" class="input" required />
+          </div>
+        </div>
+
+        <div class="field link-adjacent-field" id="link-adjacent-wrap" hidden>
+          <label class="checkbox-label">
+            <input type="checkbox" id="link-adjacent-check" checked />
+            <span>Auto-adjust neighboring month's border date</span>
+          </label>
+          <span class="field-hint" id="link-adjacent-preview"></span>
+        </div>
+
+        <div class="field">
+          <label for="period-income">Available funds (paycheck)</label>
+          <input type="text" inputmode="decimal" id="period-income" class="input num" placeholder="0.00" required />
+          <span class="field-hint">
+            The money you want to divide over your categories this period. You can leave this at 0.00 and use
+            your synced bank inflows later.
+          </span>
+        </div>
+
+        <div class="field copy-envelopes-field" id="copy-envelopes-wrap" hidden>
+          <label class="checkbox-label">
+            <input type="checkbox" id="copy-envelopes-check" checked />
+            <span>Copy categories and budgeted amounts from</span>
+          </label>
+          <select id="copy-envelopes-select" class="input"></select>
+        </div>
+
+        <div class="modal-footer">
+          <button type="button" id="delete-period-btn" class="btn btn-danger-ghost" hidden>Delete period</button>
+          <div class="modal-actions">
+            <button type="button" id="cancel-period-btn" class="btn">Cancel</button>
+            <button type="submit" class="btn btn-primary">Save</button>
+          </div>
+        </div>
+      </form>
+    </dialog>
+
+    <!-- Category (envelope) modal -->
+    <dialog id="envelope-modal" class="modal">
+      <form id="envelope-form" class="modal-content" autocomplete="off">
+        <div class="modal-header">
+          <h3 id="envelope-modal-title">Edit category</h3>
+          <button type="button" class="icon-btn" id="close-envelope-modal" aria-label="Close">
+            <svg><use href="#i-close" /></svg>
+          </button>
+        </div>
+
+        <input type="hidden" id="envelope-form-id" />
+
+        <div class="field">
+          <label for="envelope-edit-group">Category group</label>
+          <input type="text" id="envelope-edit-group" class="input" list="group-name-options" placeholder="e.g. Daily Expenses" />
+          <datalist id="group-name-options"></datalist>
+        </div>
+
+        <div class="field">
+          <label for="envelope-edit-name">Category name</label>
+          <input type="text" id="envelope-edit-name" class="input" required />
+        </div>
+
+        <div class="field">
+          <label for="envelope-edit-amount">Budgeted</label>
+          <input type="text" inputmode="decimal" id="envelope-edit-amount" class="input num" required />
+        </div>
+
+        <div class="modal-footer">
+          <button type="button" id="delete-envelope-btn" class="btn btn-danger-ghost">Delete</button>
+          <div class="modal-actions">
+            <button type="button" id="cancel-envelope-btn" class="btn">Cancel</button>
+            <button type="submit" class="btn btn-primary">Save</button>
+          </div>
+        </div>
+      </form>
+    </dialog>
+
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>

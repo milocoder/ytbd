@@ -1,0 +1,23 @@
+# Environment variables
+.env
+.env.local
+.env.*.local
+
+# SQLite database files
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+
+# Actual Budget local sync cache
+actual-cache/
+
+# Dependencies & build output
+node_modules/
+dist/
+client/dist/
+client/node_modules/
+
+# Logs & OS files
+*.log
+.DS_Store
