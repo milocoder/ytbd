@@ -247,8 +247,8 @@ function startServer() {
     retentionDays: config.backupRetentionDays,
   });
 
-  const server = app.listen(config.port, () => {
-    console.log(`Envelope Budget app listening on http://localhost:${config.port}`);
+  const server = app.listen(config.port, config.host, () => {
+    console.log(`Envelope Budget app listening on http://${config.host}:${config.port}`);
     console.log(`Database: ${config.dbPath}`);
   });
 

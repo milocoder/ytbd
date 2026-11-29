@@ -2,6 +2,7 @@ import 'dotenv/config';
 import path from 'node:path';
 
 export interface AppConfig {
+  host: string;
   port: number;
   currency: string;
   dbPath: string;
@@ -17,6 +18,7 @@ export interface AppConfig {
 }
 
 export function getConfig(): AppConfig {
+  const host = (process.env.HOST ?? '127.0.0.1').trim() || '127.0.0.1';
   const port = Number(process.env.PORT ?? 3000);
   const rawCurrency = (process.env.CURRENCY ?? 'EUR').trim().toUpperCase();
   const currency = /^[A-Z]{3}$/.test(rawCurrency) ? rawCurrency : 'EUR';
@@ -27,6 +29,7 @@ export function getConfig(): AppConfig {
     Number.isInteger(rawRetention) && rawRetention > 0 ? rawRetention : 56;
 
   return {
+    host,
     port: Number.isFinite(port) ? port : 3000,
     currency,
     dbPath: path.resolve(process.env.DB_PATH ?? './budget.db'),
