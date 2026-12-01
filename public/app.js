@@ -5,6 +5,7 @@
 const COLLAPSED_KEY = 'ytbd-collapsed-groups';
 
 const state = {
+  auth: { enabled: false, authenticated: true, requireUsername: false },
   view: 'budget', // 'budget' | 'account'
   selectedAccountId: 'all', // 'all' | account uuid
   config: null,
@@ -26,6 +27,17 @@ const state = {
 const $ = (id) => document.getElementById(id);
 
 const els = {
+  // auth
+  loginGate: $('login-gate'),
+  loginForm: $('login-form'),
+  loginUsernameWrap: $('login-username-wrap'),
+  loginUsername: $('login-username'),
+  loginPassword: $('login-password'),
+  loginError: $('login-error'),
+  loginSubmitBtn: $('login-submit-btn'),
+  appShell: $('app-shell'),
+  logoutBtn: $('logout-btn'),
+
   // sidebar
   navItems: document.querySelectorAll('[data-nav]'),
   sbAllBalance: $('sb-all-balance'),
@@ -34,6 +46,7 @@ const els = {
   sbUncatItem: $('sb-uncat-item'),
   sbUncatCount: $('sb-uncat-count'),
   sbLastSynced: $('sb-last-synced'),
+  mobileAccountBar: $('mobile-account-bar'),
 
   // titlebar
   syncBtn: $('sync-btn'),
@@ -372,14 +385,45 @@ function showToast(message, type = 'info', durationMs = 4800) {
   setTimeout(() => toast.remove(), durationMs);
 }
 
+/* ---------- Auth ---------- */
+function showLoginGate(message = '') {
+  state.auth.authenticated = false;
+  els.loginUsernameWrap.hidden = !state.auth.requireUsername;
+  els.loginUsername.required = Boolean(state.auth.requireUsername);
+  els.loginError.textContent = message;
+  els.loginError.hidden = !message;
+  els.loginGate.hidden = false;
+  els.appShell.hidden = true;
+  if (state.auth.requireUsername && !els.loginUsername.value) {
+    els.loginUsername.focus();
+  } else {
+    els.loginPassword.focus();
+  }
+}
+
+function hideLoginGate() {
+  state.auth.authenticated = true;
+  els.loginGate.hidden = true;
+  els.appShell.hidden = false;
+  els.logoutBtn.hidden = !state.auth.enabled;
+  els.loginPassword.value = '';
+  els.loginError.hidden = true;
+}
+
 /* ---------- API ---------- */
 async function apiFetch(url, options = {}) {
   const res = await fetch(url, {
+    credentials: 'same-origin',
     headers: { 'Content-Type': 'application/json', ...(options.headers || {}) },
     ...options,
   });
   if (res.status === 204) return null;
   const data = await res.json().catch(() => ({}));
+  if (res.status === 401 && !url.startsWith('/api/auth/')) {
+    state.auth.enabled = true;
+    showLoginGate('Your session expired. Please sign in again.');
+    throw new Error(data.error || 'Authentication required.');
+  }
   if (!res.ok) throw new Error(data.error || `Request failed (${res.status})`);
   return data;
 }
@@ -593,11 +637,32 @@ function renderSidebar() {
     if (state.view === 'budget') {
       active = nav === 'budget';
     } else if (state.txFilter === 'uncategorized') {
-      active = nav === 'uncategorized';
+      active = nav === 'uncategorized' || (nav === 'account' && !item.dataset.accountId);
     } else if (item.dataset.accountId === 'all') {
       active = state.selectedAccountId === 'all';
+    } else if (nav === 'account' && !item.dataset.accountId) {
+      active = true;
     }
     item.classList.toggle('active', active);
+  }
+
+  // Mobile account switcher bar
+  if (els.mobileAccountBar) {
+    const allActive = state.selectedAccountId === 'all';
+    const pills = [
+      `<button type="button" class="mobile-acct-pill ${allActive ? 'active' : ''}" data-mobile-account-id="all"><span>All</span><span class="mobile-acct-pill-bal num">${fmt(account.balance)}</span></button>`,
+    ];
+    for (const acc of accounts) {
+      const isActive = state.selectedAccountId === acc.id;
+      const dotClass = acc.is_manual ? 'acct-dot manual' : 'acct-dot';
+      pills.push(
+        `<button type="button" class="mobile-acct-pill ${isActive ? 'active' : ''}" data-mobile-account-id="${escapeHtml(acc.id)}"><span class="${dotClass}"></span><span>${escapeHtml(acc.name)}</span><span class="mobile-acct-pill-bal num">${fmt(acc.balance)}</span></button>`,
+      );
+    }
+    pills.push(
+      '<button type="button" class="mobile-acct-pill add" data-mobile-add-account="1">+ Account</button>',
+    );
+    els.mobileAccountBar.innerHTML = pills.join('');
   }
 }
 
@@ -2186,6 +2251,14 @@ document.querySelector('.view-container').addEventListener('scroll', () => {
   if (!els.catPicker.hidden) closeCategoryPicker();
   if (!els.monthPicker.hidden) closeMonthPicker();
 });
+window.addEventListener(
+  'scroll',
+  () => {
+    if (!els.catPicker.hidden) closeCategoryPicker();
+    if (!els.monthPicker.hidden) closeMonthPicker();
+  },
+  { passive: true },
+);
 window.addEventListener('resize', () => {
   if (!els.catPicker.hidden) closeCategoryPicker();
   if (!els.monthPicker.hidden) closeMonthPicker();
@@ -2509,7 +2582,72 @@ els.deleteTxBtn.addEventListener('click', () => {
   if (id) handleDeleteTransaction(id);
 });
 
+// Mobile account switcher interactions
+els.mobileAccountBar?.addEventListener('click', (e) => {
+  const addBtn = e.target.closest('[data-mobile-add-account]');
+  if (addBtn) {
+    openAccountModal(null);
+    return;
+  }
+  const pill = e.target.closest('[data-mobile-account-id]');
+  if (!pill) return;
+  state.selectedAccountId = pill.dataset.mobileAccountId;
+  state.txFilter = 'all';
+  state.selectedEnvelopeFilterId = null;
+  state.searchQuery = '';
+  els.txSearch.value = '';
+  renderAll();
+});
+
+// Auth form & sign out
+els.loginForm.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  els.loginError.hidden = true;
+  els.loginSubmitBtn.disabled = true;
+  try {
+    await apiFetch('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({
+        username: els.loginUsername.value.trim(),
+        password: els.loginPassword.value,
+      }),
+    });
+    hideLoginGate();
+    await loadAppData();
+  } catch (err) {
+    els.loginError.textContent = err.message || 'Sign in failed.';
+    els.loginError.hidden = false;
+    els.loginPassword.select();
+  } finally {
+    els.loginSubmitBtn.disabled = false;
+  }
+});
+
+els.logoutBtn.addEventListener('click', async () => {
+  try {
+    await apiFetch('/api/auth/logout', { method: 'POST' });
+  } catch {
+    // Ignore logout network error and still lock UI
+  }
+  state.dashboard = null;
+  state.periods = [];
+  state.config = null;
+  showLoginGate();
+});
+
 /* ---------- Boot ---------- */
+async function loadAppData() {
+  try {
+    await loadConfig();
+    await refreshPeriods();
+  } catch (err) {
+    if (state.auth.authenticated) {
+      showToast(err.message, 'error');
+      renderAll();
+    }
+  }
+}
+
 async function init() {
   renderThemeButton();
   const hash = location.hash.replace('#', '');
@@ -2517,14 +2655,29 @@ async function init() {
     state.view = 'account';
     if (hash === 'uncategorized') state.txFilter = 'uncategorized';
   }
+
   try {
-    await loadConfig();
-    await refreshPeriods();
+    const status = await apiFetch('/api/auth/status');
+    state.auth = {
+      enabled: Boolean(status.enabled),
+      authenticated: Boolean(status.authenticated),
+      requireUsername: Boolean(status.requireUsername),
+    };
+    els.logoutBtn.hidden = !state.auth.enabled;
+    if (state.auth.enabled && !state.auth.authenticated) {
+      showLoginGate();
+    } else {
+      hideLoginGate();
+      await loadAppData();
+    }
   } catch (err) {
     showToast(err.message, 'error');
     renderAll();
   }
-  setInterval(renderSidebar, 60000);
+
+  setInterval(() => {
+    if (state.auth.authenticated) renderSidebar();
+  }, 60000);
 }
 
 init();

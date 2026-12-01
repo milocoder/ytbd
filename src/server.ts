@@ -7,6 +7,7 @@ import {
   type SyncAccountOptions,
   type SyncAccountResult,
 } from './actual.js';
+import { AuthManager } from './auth.js';
 import { startNightlyBackupScheduler } from './backup.js';
 import { BudgetService, NotFoundError, ValidationError } from './budgetService.js';
 import { assertActualConfig, getConfig, type AppConfig } from './config.js';
@@ -41,9 +42,17 @@ export function createApp({
   syncRunner = syncAndFetchAccountTransactions,
 }: CreateAppOptions): express.Express {
   const app = express();
+  app.set('trust proxy', 'loopback');
   const service = new BudgetService(db);
+  const auth = new AuthManager(db, config);
 
   app.use(express.json());
+
+  app.get('/api/auth/status', auth.handleStatus);
+  app.post('/api/auth/login', auth.handleLogin);
+  app.post('/api/auth/logout', auth.handleLogout);
+
+  app.use('/api', auth.requireAuth);
 
   app.get('/api/config', (_req, res) => {
     const account = service.getAccountInfo();

@@ -15,6 +15,9 @@ export interface AppConfig {
   actualSyncId: string;
   actualAccountId: string;
   actualEncryptionPassword?: string;
+  authPassword?: string;
+  authUsername?: string;
+  sessionTtlDays?: number;
 }
 
 export function getConfig(): AppConfig {
@@ -27,6 +30,9 @@ export function getConfig(): AppConfig {
   const rawRetention = Number(process.env.BACKUP_RETENTION_DAYS ?? 56);
   const backupRetentionDays =
     Number.isInteger(rawRetention) && rawRetention > 0 ? rawRetention : 56;
+  const rawSessionTtl = Number(process.env.SESSION_TTL_DAYS ?? 180);
+  const sessionTtlDays =
+    Number.isInteger(rawSessionTtl) && rawSessionTtl > 0 ? rawSessionTtl : 180;
 
   return {
     host,
@@ -42,6 +48,9 @@ export function getConfig(): AppConfig {
     actualSyncId: (process.env.ACTUAL_SYNC_ID ?? '').trim(),
     actualAccountId: (process.env.ACTUAL_ACCOUNT_ID ?? '').trim(),
     actualEncryptionPassword: process.env.ACTUAL_ENCRYPTION_PASSWORD?.trim() || undefined,
+    authPassword: process.env.AUTH_PASSWORD?.trim() || undefined,
+    authUsername: process.env.AUTH_USERNAME?.trim() || undefined,
+    sessionTtlDays,
   };
 }
 

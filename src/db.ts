@@ -1,7 +1,7 @@
 import Database from 'better-sqlite3';
 
 // Increment whenever adding schema migrations; keep openDatabase() backward-compatible with all prior versions.
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 3;
 
 export interface Period {
   id: number;
@@ -128,10 +128,19 @@ export function openDatabase(dbPath: string): Database.Database {
       value TEXT
     );
 
+    CREATE TABLE IF NOT EXISTS sessions (
+      token_hash TEXT PRIMARY KEY,
+      created_at TEXT NOT NULL,
+      last_seen_at TEXT NOT NULL,
+      expires_at TEXT NOT NULL,
+      user_agent TEXT NOT NULL DEFAULT ''
+    );
+
     CREATE INDEX IF NOT EXISTS idx_envelopes_period_id ON envelopes(period_id);
     CREATE INDEX IF NOT EXISTS idx_transactions_period_id ON transactions(period_id);
     CREATE INDEX IF NOT EXISTS idx_transactions_envelope_id ON transactions(envelope_id);
     CREATE INDEX IF NOT EXISTS idx_transactions_date ON transactions(date);
+    CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at);
   `);
 
   // Safe migrations for existing databases

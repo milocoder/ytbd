@@ -548,3 +548,89 @@ test('manual accounts, manual transactions (add/edit/delete), and budget-neutral
     },
   );
 });
+
+test('built-in persistent cookie auth protects API, survives server restarts, and supports logout', async () => {
+  const db = openDatabase(':memory:');
+  const authConfig: AppConfig = {
+    ...makeTestConfig(),
+    authPassword: 'super-secret-password',
+    sessionTtlDays: 180,
+  };
+
+  const startTestApp = async () => {
+    const app = createApp({ config: authConfig, db });
+    const server = await new Promise<ReturnType<typeof app.listen>>((resolve) => {
+      const s = app.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    const port = (server.address() as AddressInfo).port;
+    return { server, baseUrl: `http://127.0.0.1:${port}` };
+  };
+
+  let srv = await startTestApp();
+  try {
+    // 1. Unauthenticated requests to API are rejected with 401
+    const statusBefore = await jsonFetch(`${srv.baseUrl}/api/auth/status`);
+    assert.equal(statusBefore.status, 200);
+    assert.equal(statusBefore.body.enabled, true);
+    assert.equal(statusBefore.body.authenticated, false);
+
+    const unauthConfig = await jsonFetch(`${srv.baseUrl}/api/config`);
+    assert.equal(unauthConfig.status, 401);
+
+    // 2. Wrong password returns 401
+    const badLogin = await jsonFetch(`${srv.baseUrl}/api/auth/login`, {
+      method: 'POST',
+      body: JSON.stringify({ password: 'wrong' }),
+    });
+    assert.equal(badLogin.status, 401);
+
+    // 3. Correct password sets persistent HttpOnly SameSite=Lax (+ Secure over HTTPS proxy) cookie
+    const loginRes = await fetch(`${srv.baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Forwarded-Proto': 'https',
+      },
+      body: JSON.stringify({ password: 'super-secret-password' }),
+    });
+    assert.equal(loginRes.status, 200);
+    const setCookie = loginRes.headers.get('set-cookie') ?? '';
+    assert.match(setCookie, /ytbd_session=/);
+    assert.match(setCookie, /HttpOnly/);
+    assert.match(setCookie, /SameSite=Lax/);
+    assert.match(setCookie, /Secure/);
+    assert.match(setCookie, /Max-Age=15552000/); // 180 days
+    const cookiePair = setCookie.split(';')[0];
+
+    // 4. Authenticated request succeeds
+    const authedConfig = await jsonFetch(`${srv.baseUrl}/api/config`, {
+      headers: { Cookie: cookiePair },
+    });
+    assert.equal(authedConfig.status, 200);
+
+    // 5. Simulate server restart (new Express app instance sharing the same SQLite DB) -> session persists!
+    await new Promise<void>((resolve) => srv.server.close(() => resolve()));
+    srv = await startTestApp();
+
+    const afterRestart = await jsonFetch(`${srv.baseUrl}/api/config`, {
+      headers: { Cookie: cookiePair },
+    });
+    assert.equal(afterRestart.status, 200);
+
+    // 6. Logout revokes session in DB so old cookie is rejected
+    const logoutRes = await fetch(`${srv.baseUrl}/api/auth/logout`, {
+      method: 'POST',
+      headers: { Cookie: cookiePair },
+    });
+    assert.equal(logoutRes.status, 200);
+    assert.match(logoutRes.headers.get('set-cookie') ?? '', /Max-Age=0/);
+
+    const afterLogout = await jsonFetch(`${srv.baseUrl}/api/config`, {
+      headers: { Cookie: cookiePair },
+    });
+    assert.equal(afterLogout.status, 401);
+  } finally {
+    await new Promise<void>((resolve) => srv.server.close(() => resolve()));
+    db.close();
+  }
+});
