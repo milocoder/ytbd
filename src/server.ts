@@ -140,21 +140,122 @@ export function createApp({
     res.status(204).end();
   });
 
+  app.post('/api/accounts', (req, res) => {
+    const body = req.body ?? {};
+    const result = service.createAccount({
+      name: body.name,
+      starting_balance: body.starting_balance,
+      starting_date: body.starting_date,
+    });
+    res.status(201).json(result);
+  });
+
+  app.patch('/api/accounts/:id', (req, res) => {
+    const accountId = req.params.id;
+    if (!accountId || typeof accountId !== 'string') {
+      throw new ValidationError('Invalid account id.');
+    }
+    const body = req.body ?? {};
+    const account = service.updateAccount(accountId, {
+      name: body.name,
+    });
+    res.json({ account });
+  });
+
+  app.delete('/api/accounts/:id', (req, res) => {
+    const accountId = req.params.id;
+    if (!accountId || typeof accountId !== 'string') {
+      throw new ValidationError('Invalid account id.');
+    }
+    service.deleteAccount(accountId);
+    res.status(204).end();
+  });
+
+  app.post('/api/transactions', (req, res) => {
+    const body = req.body ?? {};
+    const rawEnvelopeId = body.envelope_id;
+    const envelopeId =
+      rawEnvelopeId === undefined || rawEnvelopeId === null || rawEnvelopeId === ''
+        ? null
+        : Number(rawEnvelopeId);
+
+    const result = service.createTransaction({
+      account_id: body.account_id,
+      date: body.date,
+      payee: body.payee,
+      notes: body.notes,
+      amount: body.amount,
+      envelope_id: envelopeId,
+      transfer_account_id: body.transfer_account_id ?? null,
+    });
+    res.status(201).json(result);
+  });
+
   app.patch('/api/transactions/:id', (req, res) => {
     const txId = req.params.id;
     if (!txId || typeof txId !== 'string') {
       throw new ValidationError('Invalid transaction id.');
     }
     const body = req.body ?? {};
-    if (!('envelope_id' in body)) {
-      throw new ValidationError('Request body must include envelope_id (number or null).');
+    const allowedKeys = [
+      'envelope_id',
+      'transfer_account_id',
+      'account_id',
+      'date',
+      'payee',
+      'notes',
+      'amount',
+    ];
+    if (!allowedKeys.some((k) => k in body)) {
+      throw new ValidationError(
+        'Request body must include at least one editable transaction field.',
+      );
     }
-    const rawEnvelopeId = body.envelope_id;
-    const envelopeId =
-      rawEnvelopeId === null || rawEnvelopeId === '' ? null : Number(rawEnvelopeId);
 
-    const transaction = service.categorizeTransaction(txId, envelopeId);
-    res.json({ transaction });
+    const input: {
+      envelope_id?: number | null;
+      transfer_account_id?: string | null;
+      account_id?: string;
+      date?: string;
+      payee?: string;
+      notes?: string;
+      amount?: number;
+    } = {};
+
+    if ('envelope_id' in body) {
+      const rawEnvelopeId = body.envelope_id;
+      input.envelope_id =
+        rawEnvelopeId === null || rawEnvelopeId === '' ? null : Number(rawEnvelopeId);
+    }
+    if ('transfer_account_id' in body) {
+      input.transfer_account_id =
+        body.transfer_account_id === null || body.transfer_account_id === ''
+          ? null
+          : String(body.transfer_account_id);
+    }
+    if ('account_id' in body) input.account_id = body.account_id;
+    if ('date' in body) input.date = body.date;
+    if ('payee' in body) input.payee = body.payee;
+    if ('notes' in body) input.notes = body.notes;
+    if ('amount' in body) input.amount = body.amount;
+
+    const result = service.updateTransaction(txId, input);
+    res.json(result);
+  });
+
+  app.delete('/api/transactions/:id', (req, res) => {
+    const txId = req.params.id;
+    if (!txId || typeof txId !== 'string') {
+      throw new ValidationError('Invalid transaction id.');
+    }
+    const result = service.deleteTransaction(txId);
+    res.json(result);
+  });
+
+  app.get('/api/periods/:id/copy-previous-budget/preview', (req, res) => {
+    const periodId = parseIntId(req.params.id, 'period id');
+    const preview = service.previewCopyPreviousPeriodBudget(periodId);
+    res.json(preview);
   });
 
   app.post('/api/periods/:id/copy-previous-budget', (req, res) => {

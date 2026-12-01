@@ -236,6 +236,21 @@ test('full Actual parity: income categories, rollover balances, multi-account, l
       );
       assert.equal(febDining.carryover_in, 0);
 
+      // Preview copy previous budget (Dec -> Jan) without modifying Jan yet
+      const previewRes = await jsonFetch(
+        `${baseUrl}/api/periods/${janRes.body.period.id}/copy-previous-budget/preview`,
+      );
+      assert.equal(previewRes.status, 200);
+      assert.equal(previewRes.body.previous_period.id, decId);
+      assert.equal(previewRes.body.matched_count, 3);
+      assert.equal(previewRes.body.changed_count, 2);
+      assert.equal(previewRes.body.total_current, 0);
+      assert.equal(previewRes.body.total_proposed, 160000);
+
+      // Verify preview did not mutate Jan budgeted amounts
+      const janBeforeCopy = await jsonFetch(`${baseUrl}/api/periods/${janRes.body.period.id}`);
+      assert.equal(janBeforeCopy.body.summary.total_assigned, 0);
+
       // Copy previous budget works (copy Dec -> Jan)
       const copyRes = await jsonFetch(
         `${baseUrl}/api/periods/${janRes.body.period.id}/copy-previous-budget`,
@@ -311,6 +326,225 @@ test('full Actual parity: income categories, rollover balances, multi-account, l
       const movedTx3 = decAfterMove.body.transactions.find((t: { id: string }) => t.id === 'tx-3');
       assert.ok(movedTx3);
       assert.equal(movedTx3.envelope_id, diningOut.id);
+    },
+  );
+});
+
+test('manual accounts, manual transactions (add/edit/delete), and budget-neutral account transfers', async () => {
+  const mockAccounts: ActualAccountSummary[] = [
+    { id: 'acc-asn', name: 'ASN Current Account', offbudget: false, closed: false },
+  ];
+
+  const actualCategories: ActualCategorySummary[] = [
+    { id: 'cat-groc', name: 'Groceries', groupName: 'Essentials', isIncome: false, budgeted: 40000, sortOrder: 0 },
+    { id: 'cat-sal', name: 'Salary', groupName: 'Income', isIncome: true, budgeted: 0, sortOrder: 1 },
+    { id: 'cat-start', name: 'Starting Balances', groupName: 'Income', isIncome: true, budgeted: 0, sortOrder: 2 },
+  ];
+
+  const actualRows: ActualTransactionRecord[] = [
+    {
+      id: 'tx-sal',
+      imported_id: 'imp-sal',
+      account_id: 'acc-asn',
+      account_name: 'ASN Current Account',
+      date: '2026-11-25',
+      payee: 'Employer',
+      notes: '',
+      amount: 100000,
+      category_name: 'Salary',
+    },
+    {
+      id: 'tx-rev-out',
+      imported_id: 'imp-rev-out',
+      account_id: 'acc-asn',
+      account_name: 'ASN Current Account',
+      date: '2026-12-01',
+      payee: 'Revolut Bank UAB',
+      notes: 'Top up',
+      amount: -3000,
+      category_name: null,
+    },
+  ];
+
+  await withServer(
+    () => ({ accounts: mockAccounts, categories: actualCategories, transactions: actualRows }),
+    async (baseUrl) => {
+      // Initial sync imports ASN Current Account with €1000 salary and €30 uncategorized outflow to Revolut
+      const sync1 = await jsonFetch(`${baseUrl}/api/sync`, { method: 'POST' });
+      assert.equal(sync1.status, 200);
+
+      const decRes = await jsonFetch(`${baseUrl}/api/periods/ensure`, {
+        method: 'POST',
+        body: JSON.stringify({ monthKey: '2026-12' }),
+      });
+      const decId = decRes.body.period.id;
+      const groceries = decRes.body.dashboard.envelopes.find(
+        (e: { name: string }) => e.name === 'Groceries',
+      );
+      assert.equal(decRes.body.dashboard.summary.uncategorized_count, 1);
+
+      // 1. Create manual Revolut account with €0 starting balance
+      const createAcct = await jsonFetch(`${baseUrl}/api/accounts`, {
+        method: 'POST',
+        body: JSON.stringify({ name: 'Revolut', starting_balance: 0 }),
+      });
+      assert.equal(createAcct.status, 201);
+      const revolutId = createAcct.body.account.id;
+      assert.equal(createAcct.body.account.is_manual, true);
+      assert.equal(createAcct.body.account.balance, 0);
+      assert.equal(createAcct.body.startingTransaction, null);
+
+      // Cannot delete synced account
+      const delSynced = await jsonFetch(`${baseUrl}/api/accounts/acc-asn`, { method: 'DELETE' });
+      assert.equal(delSynced.status, 400);
+
+      // 2. Mark synced ASN -€30.00 transaction as a Transfer to Revolut
+      const makeTransfer = await jsonFetch(`${baseUrl}/api/transactions/tx-rev-out`, {
+        method: 'PATCH',
+        body: JSON.stringify({ transfer_account_id: revolutId }),
+      });
+      assert.equal(makeTransfer.status, 200);
+      assert.equal(makeTransfer.body.transaction.transfer_account_id, revolutId);
+      assert.ok(makeTransfer.body.counterpart);
+      assert.equal(makeTransfer.body.counterpart.account_id, revolutId);
+      assert.equal(makeTransfer.body.counterpart.amount, 3000);
+      assert.equal(makeTransfer.body.counterpart.is_manual, 1);
+      const revCounterpartId = makeTransfer.body.counterpart.id;
+
+      // Verify balances & budget math: ASN = 970.00, Revolut = 30.00, All = 1000.00, Uncategorized = 0, Spent = 0
+      const dashAfterTransfer = await jsonFetch(`${baseUrl}/api/periods/${decId}`);
+      assert.equal(dashAfterTransfer.body.account.balance, 100000);
+      assert.equal(dashAfterTransfer.body.summary.uncategorized_count, 0);
+      assert.equal(dashAfterTransfer.body.summary.total_spent, 0);
+      assert.equal(dashAfterTransfer.body.summary.categorized_income, 100000);
+      const asnSummary = dashAfterTransfer.body.accounts.find((a: { id: string }) => a.id === 'acc-asn');
+      const revSummary = dashAfterTransfer.body.accounts.find((a: { id: string }) => a.id === revolutId);
+      assert.equal(asnSummary.balance, 97000);
+      assert.equal(revSummary.balance, 3000);
+
+      // Subsequent bank sync preserves manual Revolut account and the transfer link
+      const sync2 = await jsonFetch(`${baseUrl}/api/sync`, { method: 'POST' });
+      assert.equal(sync2.status, 200);
+      const dashAfterResync = await jsonFetch(`${baseUrl}/api/periods/${decId}`);
+      assert.equal(dashAfterResync.body.accounts.length, 2);
+      assert.equal(dashAfterResync.body.summary.uncategorized_count, 0);
+
+      // 3. Manually add a €12.50 expense in Revolut under Groceries
+      const addManualTx = await jsonFetch(`${baseUrl}/api/transactions`, {
+        method: 'POST',
+        body: JSON.stringify({
+          account_id: revolutId,
+          date: '2026-12-02',
+          payee: 'Albert Heijn',
+          notes: 'Lunch',
+          amount: -1250,
+          envelope_id: groceries.id,
+        }),
+      });
+      assert.equal(addManualTx.status, 201);
+      const manualTxId = addManualTx.body.transaction.id;
+      assert.equal(addManualTx.body.transaction.is_manual, 1);
+
+      const dashAfterSpend = await jsonFetch(`${baseUrl}/api/periods/${decId}`);
+      const revAfterSpend = dashAfterSpend.body.accounts.find((a: { id: string }) => a.id === revolutId);
+      assert.equal(revAfterSpend.balance, 1750); // 30.00 - 12.50
+      assert.equal(dashAfterSpend.body.account.balance, 98750); // 1000.00 - 12.50
+      const grocAfterSpend = dashAfterSpend.body.envelopes.find(
+        (e: { id: number }) => e.id === groceries.id,
+      );
+      assert.equal(grocAfterSpend.spent_amount, 1250);
+
+      // Edit the manual expense to €15.00
+      const editManualTx = await jsonFetch(`${baseUrl}/api/transactions/${manualTxId}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ amount: -1500, notes: 'Lunch + drink' }),
+      });
+      assert.equal(editManualTx.status, 200);
+      assert.equal(editManualTx.body.transaction.amount, -1500);
+
+      // Cannot edit amount/payee or delete a synced bank transaction
+      const editSyncedFail = await jsonFetch(`${baseUrl}/api/transactions/tx-sal`, {
+        method: 'PATCH',
+        body: JSON.stringify({ amount: 99999 }),
+      });
+      assert.equal(editSyncedFail.status, 400);
+      const delSyncedTxFail = await jsonFetch(`${baseUrl}/api/transactions/tx-sal`, {
+        method: 'DELETE',
+      });
+      assert.equal(delSyncedTxFail.status, 400);
+
+      // Delete the manual expense -> Revolut returns to €30.00 and Groceries spent returns to 0
+      const delManualTx = await jsonFetch(`${baseUrl}/api/transactions/${manualTxId}`, {
+        method: 'DELETE',
+      });
+      assert.equal(delManualTx.status, 200);
+      assert.deepEqual(delManualTx.body.deletedIds, [manualTxId]);
+
+      // 4. Deleting the manual transfer counterpart in Revolut unlinks synced tx-rev-out cleanly
+      const delCounterpart = await jsonFetch(`${baseUrl}/api/transactions/${revCounterpartId}`, {
+        method: 'DELETE',
+      });
+      assert.equal(delCounterpart.status, 200);
+      assert.equal(delCounterpart.body.unlinkedId, 'tx-rev-out');
+
+      const dashAfterUnlink = await jsonFetch(`${baseUrl}/api/periods/${decId}`);
+      assert.equal(dashAfterUnlink.body.summary.uncategorized_count, 1);
+      const revAfterUnlink = dashAfterUnlink.body.accounts.find((a: { id: string }) => a.id === revolutId);
+      assert.equal(revAfterUnlink.balance, 0);
+
+      // 5. Add a manual transfer directly via POST /api/transactions -> creates & deletes both legs cleanly
+      const manualTransfer = await jsonFetch(`${baseUrl}/api/transactions`, {
+        method: 'POST',
+        body: JSON.stringify({
+          account_id: 'acc-asn',
+          transfer_account_id: revolutId,
+          date: '2026-12-03',
+          amount: -5000,
+          notes: 'Manual move',
+        }),
+      });
+      assert.equal(manualTransfer.status, 201);
+      assert.ok(manualTransfer.body.counterpart);
+      assert.equal(manualTransfer.body.counterpart.amount, 5000);
+
+      // Updating manual transfer amount updates both legs
+      const updateManualTransfer = await jsonFetch(
+        `${baseUrl}/api/transactions/${manualTransfer.body.transaction.id}`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify({ amount: -6000 }),
+        },
+      );
+      assert.equal(updateManualTransfer.status, 200);
+      assert.equal(updateManualTransfer.body.counterpart.amount, 6000);
+
+      // Deleting one side of a manual transfer deletes both sides
+      const delManualTransfer = await jsonFetch(
+        `${baseUrl}/api/transactions/${manualTransfer.body.transaction.id}`,
+        { method: 'DELETE' },
+      );
+      assert.equal(delManualTransfer.status, 200);
+      assert.equal(delManualTransfer.body.deletedIds.length, 2);
+
+      // 6. Rename and delete manual account
+      const renameAcct = await jsonFetch(`${baseUrl}/api/accounts/${revolutId}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ name: 'Revolut Personal' }),
+      });
+      assert.equal(renameAcct.status, 200);
+      assert.equal(renameAcct.body.account.name, 'Revolut Personal');
+
+      // Re-link synced tx-rev-out, then delete manual account -> synced tx becomes unlinked, account removed
+      await jsonFetch(`${baseUrl}/api/transactions/tx-rev-out`, {
+        method: 'PATCH',
+        body: JSON.stringify({ transfer_account_id: revolutId }),
+      });
+      const delAcct = await jsonFetch(`${baseUrl}/api/accounts/${revolutId}`, { method: 'DELETE' });
+      assert.equal(delAcct.status, 204);
+
+      const dashAfterDelAcct = await jsonFetch(`${baseUrl}/api/periods/${decId}`);
+      assert.equal(dashAfterDelAcct.body.accounts.length, 1);
+      assert.equal(dashAfterDelAcct.body.summary.uncategorized_count, 1);
     },
   );
 });

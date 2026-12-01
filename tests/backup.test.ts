@@ -131,6 +131,77 @@ test('older pre-migration backup DBs remain safely importable via openDatabase()
   }
 });
 
+test('v1 backup DB migrates cleanly to latest schema and supports manual accounts & transfers', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ytbd-v1-backup-'));
+  const v1Path = path.join(tmpDir, 'legacy-v1.db');
+
+  const raw = new Database(v1Path);
+  raw.exec(`
+    CREATE TABLE periods (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL,
+      period_key TEXT,
+      start_date TEXT NOT NULL,
+      end_date TEXT NOT NULL,
+      allocated_income INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE TABLE envelopes (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      period_id INTEGER NOT NULL,
+      name TEXT NOT NULL,
+      category_key TEXT NOT NULL DEFAULT '',
+      group_name TEXT NOT NULL DEFAULT '',
+      sort_order INTEGER NOT NULL DEFAULT 0,
+      is_income INTEGER NOT NULL DEFAULT 0,
+      assigned_amount INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE TABLE transactions (
+      id TEXT PRIMARY KEY,
+      imported_id TEXT UNIQUE,
+      period_id INTEGER,
+      envelope_id INTEGER,
+      account_id TEXT,
+      account_name TEXT,
+      date TEXT NOT NULL,
+      payee TEXT NOT NULL DEFAULT '',
+      notes TEXT NOT NULL DEFAULT '',
+      amount INTEGER NOT NULL,
+      actual_category TEXT
+    );
+    CREATE TABLE accounts (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      offbudget INTEGER NOT NULL DEFAULT 0,
+      closed INTEGER NOT NULL DEFAULT 0,
+      sort_order INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE TABLE app_meta (key TEXT PRIMARY KEY, value TEXT);
+    INSERT INTO app_meta (key, value) VALUES ('schema_version', '1');
+    INSERT INTO accounts (id, name, offbudget, closed, sort_order) VALUES ('acc-1', 'ASN Current Account', 0, 0, 0);
+    INSERT INTO periods (id, name, period_key, start_date, end_date, allocated_income)
+      VALUES (1, 'December 2026', '2026-12', '2026-11-25', '2026-12-24', 0);
+    INSERT INTO transactions (id, imported_id, period_id, envelope_id, account_id, account_name, date, payee, notes, amount, actual_category)
+      VALUES ('tx-v1', 'imp-v1', 1, NULL, 'acc-1', 'ASN Current Account', '2026-12-01', 'Revolut Bank UAB', '', -3000, NULL);
+  `);
+  raw.pragma('user_version = 1');
+  raw.close();
+
+  const migrated = openDatabase(v1Path);
+  try {
+    assert.equal(migrated.pragma('user_version', { simple: true }), SCHEMA_VERSION);
+    const service = new BudgetService(migrated);
+    const { account: revolut } = service.createAccount({ name: 'Revolut', starting_balance: 0 });
+    service.updateTransaction('tx-v1', { transfer_account_id: revolut.id });
+    const dash = service.getPeriodDashboard(1);
+    assert.equal(dash.summary.uncategorized_count, 0);
+    assert.equal(dash.accounts.find((a) => a.id === revolut.id)?.balance, 3000);
+    assert.equal(dash.accounts.find((a) => a.id === 'acc-1')?.balance, -3000);
+  } finally {
+    migrated.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 test('computeNextBackupRun schedules same day before target time and next day after', () => {
   const before = computeNextBackupRun('03:00', new Date(2026, 10, 29, 2, 15, 0));
   assert.equal(before.getDate(), 29);

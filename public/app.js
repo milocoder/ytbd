@@ -18,6 +18,8 @@ const state = {
   searchQuery: '',
   syncing: false,
   navigating: false,
+  copyPreview: null,
+  copyApplying: false,
   collapsedGroups: new Set(JSON.parse(localStorage.getItem(COLLAPSED_KEY) || '[]')),
 };
 
@@ -28,6 +30,7 @@ const els = {
   navItems: document.querySelectorAll('[data-nav]'),
   sbAllBalance: $('sb-all-balance'),
   sbAccountList: $('sb-account-list'),
+  addAccountBtn: $('add-account-btn'),
   sbUncatItem: $('sb-uncat-item'),
   sbUncatCount: $('sb-uncat-count'),
   sbLastSynced: $('sb-last-synced'),
@@ -76,6 +79,16 @@ const els = {
   toBudgetLabel: $('to-budget-label'),
   toBudgetAmount: $('to-budget-amount'),
   addGroupBtn: $('add-group-btn'),
+  copyPreviewBar: $('copy-preview-bar'),
+  copyPreviewTitle: $('copy-preview-title'),
+  copyPreviewMeta: $('copy-preview-meta'),
+  copyPreviewYesBtn: $('copy-preview-yes-btn'),
+  copyPreviewNoBtn: $('copy-preview-no-btn'),
+  budgetTable: $('budget-table'),
+  budgetColgroup: $('budget-colgroup'),
+  thCopyPreview: $('th-copy-preview'),
+  copyPreviewColLabel: $('copy-preview-col-label'),
+  totalCopyPreview: $('total-copy-preview'),
   totalBudgeted: $('total-budgeted'),
   totalSpent: $('total-spent'),
   totalBalance: $('total-balance'),
@@ -84,7 +97,9 @@ const els = {
 
   // account view
   accountTitle: $('account-title'),
+  editAccountBtn: $('edit-account-btn'),
   accountBalance: $('account-balance'),
+  addTxBtn: $('add-tx-btn'),
   accountSyncBtn: $('account-sync-btn'),
   accountPrevBtn: $('account-prev-btn'),
   accountNextBtn: $('account-next-btn'),
@@ -144,6 +159,41 @@ const els = {
   deleteEnvelopeBtn: $('delete-envelope-btn'),
   closeEnvelopeModal: $('close-envelope-modal'),
   cancelEnvelopeBtn: $('cancel-envelope-btn'),
+
+  // account modal
+  accountModal: $('account-modal'),
+  accountModalTitle: $('account-modal-title'),
+  accountForm: $('account-form'),
+  accountFormId: $('account-form-id'),
+  accountFormName: $('account-form-name'),
+  accountStartingFields: $('account-starting-fields'),
+  accountStartingBalance: $('account-starting-balance'),
+  accountStartingDate: $('account-starting-date'),
+  accountStartingHint: $('account-starting-hint'),
+  deleteAccountBtn: $('delete-account-btn'),
+  closeAccountModal: $('close-account-modal'),
+  cancelAccountBtn: $('cancel-account-btn'),
+
+  // transaction modal
+  txModal: $('tx-modal'),
+  txModalTitle: $('tx-modal-title'),
+  txForm: $('tx-form'),
+  txFormId: $('tx-form-id'),
+  txTypeBtns: document.querySelectorAll('[data-tx-type]'),
+  txAccountWrap: $('tx-account-wrap'),
+  txFormAccountLabel: $('tx-form-account-label'),
+  txFormAccount: $('tx-form-account'),
+  txFormDate: $('tx-form-date'),
+  txTransferTargetWrap: $('tx-transfer-target-wrap'),
+  txFormTransferAccount: $('tx-form-transfer-account'),
+  txFormPayee: $('tx-form-payee'),
+  txFormAmount: $('tx-form-amount'),
+  txCategoryWrap: $('tx-category-wrap'),
+  txFormCategory: $('tx-form-category'),
+  txFormNotes: $('tx-form-notes'),
+  deleteTxBtn: $('delete-tx-btn'),
+  closeTxModal: $('close-tx-modal'),
+  cancelTxBtn: $('cancel-tx-btn'),
 };
 
 /* ---------- Formatting helpers ---------- */
@@ -246,7 +296,7 @@ function escapeHtml(str) {
  * Parses money input like Actual does, including simple arithmetic
  * ("100", "12,50", "100+25.5", "(40*3)-10"). Returns integer cents or null.
  */
-function parseMoneyToCents(raw, { allowEmpty = false } = {}) {
+function parseMoneyToCents(raw, { allowEmpty = false, allowNegative = false } = {}) {
   let s = String(raw ?? '').trim().replace(/\s+/g, '');
   if (s === '') return allowEmpty ? 0 : null;
 
@@ -306,7 +356,7 @@ function parseMoneyToCents(raw, { allowEmpty = false } = {}) {
 
   try {
     const value = parseExpr();
-    if (pos !== s.length || !Number.isFinite(value) || value < 0) return null;
+    if (pos !== s.length || !Number.isFinite(value) || (!allowNegative && value < 0)) return null;
     return Math.round(value * 100);
   } catch {
     return null;
@@ -360,6 +410,9 @@ async function refreshPeriods(preferredPeriodId = null) {
 }
 
 async function loadDashboard(periodId) {
+  if (state.copyPreview && state.copyPreview.periodId !== periodId) {
+    state.copyPreview = null;
+  }
   state.dashboard = await apiFetch(`/api/periods/${periodId}`);
   state.activeMonthKey =
     state.dashboard.month_key ||
@@ -378,6 +431,7 @@ async function loadDashboard(periodId) {
 async function goToMonth(monthKey) {
   if (state.navigating) return;
   state.navigating = true;
+  state.copyPreview = null;
   closeCategoryPicker();
   closeMonthPicker();
   try {
@@ -515,9 +569,10 @@ function renderSidebar() {
         state.view === 'account' &&
         state.txFilter !== 'uncategorized' &&
         state.selectedAccountId === acc.id;
+      const dotClass = acc.is_manual ? 'acct-dot manual' : 'acct-dot';
       return `
         <a href="#account" class="acct-item ${isActive ? 'active' : ''}" data-account-id="${escapeHtml(acc.id)}">
-          <span class="acct-dot"></span>
+          <span class="${dotClass}" title="${acc.is_manual ? 'Manual account' : 'Bank-synced account'}"></span>
           <span class="acct-name" title="${escapeHtml(acc.name)}">${escapeHtml(acc.name)}</span>
           <span class="acct-balance num">${fmt(acc.balance)}</span>
         </a>
@@ -780,6 +835,48 @@ function renderBudget() {
   els.totalBalance.textContent = fmt(summary.total_remaining);
   els.totalBalance.style.color = summary.total_remaining < 0 ? 'var(--red)' : '';
 
+  // Copy-last-month side-by-side comparison mode
+  const preview =
+    state.copyPreview && state.copyPreview.periodId === period.id ? state.copyPreview : null;
+  const previewActive = Boolean(preview);
+  const prevName = preview ? preview.previous_period.name : '';
+
+  els.budgetTable.classList.toggle('has-copy-preview', previewActive);
+  els.copyPreviewBar.hidden = !previewActive;
+  els.thCopyPreview.hidden = !previewActive;
+  els.copyPrevBudgetBtn.classList.toggle('active', previewActive);
+  els.budgetColgroup.innerHTML = previewActive
+    ? '<col class="col-cat" /><col class="col-amt" /><col class="col-amt col-copy-preview" /><col class="col-amt" /><col class="col-amt" />'
+    : '<col class="col-cat" /><col class="col-amt" /><col class="col-amt" /><col class="col-amt" />';
+
+  if (previewActive) {
+    let totalProposed = 0;
+    let changedCount = 0;
+    for (const env of envelopes) {
+      if (env.is_income) continue;
+      const prevAmt = preview.itemsByEnvId.get(env.id);
+      if (prevAmt !== undefined) {
+        totalProposed += prevAmt;
+        if (prevAmt !== env.assigned_amount) changedCount += 1;
+      } else {
+        totalProposed += env.assigned_amount;
+      }
+    }
+
+    els.copyPreviewColLabel.textContent = prevName;
+    els.totalCopyPreview.textContent = fmt(totalProposed);
+    els.copyPreviewTitle.textContent = `Copy budgeted amounts from ${prevName}?`;
+    const changeLabel =
+      changedCount === 0
+        ? `All categories already match ${prevName}`
+        : changedCount === 1
+          ? `1 category will change`
+          : `${changedCount} categories will change`;
+    els.copyPreviewMeta.innerHTML = `${escapeHtml(changeLabel)} · Total: <span class="num">${fmt(summary.total_assigned)}</span> → <span class="num">${fmt(totalProposed)}</span>`;
+    els.copyPreviewYesBtn.disabled = state.copyApplying;
+    els.copyPreviewNoBtn.disabled = state.copyApplying;
+  }
+
   // Group datalist for modal
   const groups = groupEnvelopes(envelopes);
   els.groupNameOptions.innerHTML = groups
@@ -809,6 +906,7 @@ function renderBudget() {
             </div>
           </td>
           <td></td>
+          ${previewActive ? '<td class="bt-col-preview"></td>' : ''}
           <td class="bt-income-received-head">Received</td>
           <td class="bt-amount num"><span class="bal num ${balanceClass(group.received)}">${fmt(group.received)}</span></td>
         </tr>
@@ -823,6 +921,7 @@ function renderBudget() {
               </div>
             </td>
             <td></td>
+            ${previewActive ? '<td class="bt-col-preview"></td>' : ''}
             <td></td>
             <td class="bt-amount bt-spent-cell num ${env.received_amount === 0 ? 'zero' : ''}">
               <button type="button" class="bt-spent-link" data-action="show-category-tx" title="Show income transactions">${fmt(env.received_amount)}</button>
@@ -831,6 +930,17 @@ function renderBudget() {
         `);
       }
       continue;
+    }
+
+    let groupPreviewCell = '';
+    if (previewActive) {
+      let groupProposed = 0;
+      for (const env of group.envelopes) {
+        const prevAmt = preview.itemsByEnvId.get(env.id);
+        groupProposed += prevAmt !== undefined ? prevAmt : env.assigned_amount;
+      }
+      const groupChanged = groupProposed !== group.assigned;
+      groupPreviewCell = `<td class="bt-amount bt-col-preview bt-preview-group num ${groupChanged ? 'changed' : 'same'}">${fmt(groupProposed)}</td>`;
     }
 
     rows.push(`
@@ -847,6 +957,7 @@ function renderBudget() {
           </div>
         </td>
         <td class="bt-amount num">${fmt(group.assigned)}</td>
+        ${groupPreviewCell}
         <td class="bt-amount bt-col-spent num">${fmt(-group.spent)}</td>
         <td class="bt-amount"><span class="bal num ${balanceClass(group.remaining)}">${fmt(group.remaining)}</span></td>
       </tr>
@@ -876,6 +987,18 @@ function renderBudget() {
         ? `<span class="spent-flow spent-flow-in">+${fmt(env.inflow_amount)}</span><span class="spent-net">${fmt(0)}</span><span class="spent-flow spent-flow-out">-${fmt(env.outflow_amount)}</span>`
         : fmt(-env.spent_amount);
 
+      let catPreviewCell = '';
+      if (previewActive) {
+        const prevAmt = preview.itemsByEnvId.get(env.id);
+        if (prevAmt === undefined) {
+          catPreviewCell = `<td class="bt-amount bt-col-preview bt-preview-cell unmatched num" title="${escapeHtml(`Not in ${prevName} (will stay unchanged)`)}">—</td>`;
+        } else if (prevAmt !== env.assigned_amount) {
+          catPreviewCell = `<td class="bt-amount bt-col-preview bt-preview-cell changed num" title="${escapeHtml(`${prevName}: ${fmt(prevAmt)} (currently ${fmt(env.assigned_amount)})`)}">${fmt(prevAmt)}</td>`;
+        } else {
+          catPreviewCell = `<td class="bt-amount bt-col-preview bt-preview-cell same num" title="${escapeHtml(`Same as ${prevName}`)}">${fmt(prevAmt)}</td>`;
+        }
+      }
+
       rows.push(`
         <tr class="bt-cat ${active ? 'active' : ''}" data-env-id="${env.id}">
           <td class="bt-cat-name-cell">
@@ -887,6 +1010,7 @@ function renderBudget() {
             </div>
           </td>
           <td class="bt-amount bt-budget-cell num ${env.assigned_amount === 0 ? 'zero' : ''}" data-action="edit-budget" data-env-id="${env.id}">${fmt(env.assigned_amount)}</td>
+          ${catPreviewCell}
           <td class="bt-amount bt-col-spent bt-spent-cell num ${spentDimmed ? 'zero' : ''}">
             <button type="button" class="bt-spent-link ${hasOffsetFlows ? 'has-flows' : ''}" data-action="show-category-tx" title="${escapeHtml(spentTooltip)}">${spentContent}</button>
           </td>
@@ -1024,9 +1148,13 @@ function startAvailableFundsEdit() {
   input.select();
 }
 
+function isTransferTx(tx) {
+  return Boolean(tx && (tx.transfer_account_id || tx.transfer_id));
+}
+
 /* ---------- Account / register view ---------- */
 function renderAccount() {
-  const { transactions, envelopes, summary, account, accounts = [], period } = state.dashboard;
+  const { transactions, envelopes, account, accounts = [], period } = state.dashboard;
 
   renderPeriodNavLabels();
 
@@ -1043,15 +1171,18 @@ function renderAccount() {
   const displayBalance = selectedAcct ? selectedAcct.balance : account.balance;
   const openingBalance = selectedAcct ? selectedAcct.opening_balance : account.opening_balance ?? 0;
   const showAccountBadge = !selectedAcct && accounts.length > 1;
+  const accountNameById = new Map(accounts.map((a) => [a.id, a.name]));
 
   els.accountTitle.textContent = displayTitle;
+  els.editAccountBtn.hidden = !selectedAcct?.is_manual;
+  els.addTxBtn.disabled = accounts.length === 0;
   els.accountBalance.textContent = fmt(displayBalance);
   els.accountBalance.classList.toggle('negative', displayBalance < 0);
 
   // Filter chips
   els.filterAllBtn.classList.toggle('active', state.txFilter === 'all');
   els.filterUncategorizedBtn.classList.toggle('active', state.txFilter === 'uncategorized');
-  const uncatInView = acctTx.filter((t) => t.envelope_id === null).length;
+  const uncatInView = acctTx.filter((t) => t.envelope_id === null && !isTransferTx(t)).length;
   els.uncatChipCount.textContent = String(uncatInView);
 
   const filterEnv =
@@ -1075,11 +1206,14 @@ function renderAccount() {
   const query = state.searchQuery.trim().toLowerCase();
 
   const filtered = acctTx.filter((tx) => {
-    if (state.txFilter === 'uncategorized' && tx.envelope_id !== null) return false;
+    if (state.txFilter === 'uncategorized' && (tx.envelope_id !== null || isTransferTx(tx))) return false;
     if (state.txFilter === 'envelope' && tx.envelope_id !== state.selectedEnvelopeFilterId) return false;
     if (query) {
       const envName = tx.envelope_id ? envById.get(tx.envelope_id)?.name || '' : '';
-      const hay = `${fmtDate(tx.date)} ${tx.date} ${tx.payee} ${tx.notes} ${tx.account_name || ''} ${envName}`.toLowerCase();
+      const transferName = tx.transfer_account_id
+        ? `transfer ${accountNameById.get(tx.transfer_account_id) || ''}`
+        : '';
+      const hay = `${fmtDate(tx.date)} ${tx.date} ${tx.payee} ${tx.notes} ${tx.account_name || ''} ${envName} ${transferName}`.toLowerCase();
       if (!hay.includes(query)) return false;
     }
     return true;
@@ -1090,7 +1224,9 @@ function renderAccount() {
     els.txEmpty.hidden = false;
     els.txEmpty.innerHTML =
       acctTx.length === 0
-        ? `No transactions between ${escapeHtml(fmtRange(period.start_date, period.end_date))}. Click <strong>Bank Sync</strong> to pull transactions from Actual Budget.`
+        ? selectedAcct?.is_manual
+          ? `No transactions between ${escapeHtml(fmtRange(period.start_date, period.end_date))}. Click <strong>+ Add transaction</strong> above or transfer money from another account.`
+          : `No transactions between ${escapeHtml(fmtRange(period.start_date, period.end_date))}. Click <strong>Bank Sync</strong> or <strong>+ Add transaction</strong>.`
         : 'No transactions match this filter.';
     return;
   }
@@ -1099,6 +1235,9 @@ function renderAccount() {
   els.txTbody.innerHTML = filtered
     .map((tx) => {
       const env = tx.envelope_id ? envById.get(tx.envelope_id) : null;
+      const transferTargetName = tx.transfer_account_id
+        ? accountNameById.get(tx.transfer_account_id) || 'Account'
+        : null;
       const isStarting = /^starting balance$/i.test(tx.payee || '');
       const payment = tx.amount < 0 ? fmt(-tx.amount) : '';
       const deposit = tx.amount > 0 ? fmt(tx.amount) : '';
@@ -1107,19 +1246,46 @@ function renderAccount() {
         showAccountBadge && tx.account_name
           ? `<span class="acct-badge">${escapeHtml(tx.account_name)}</span>`
           : '';
+
+      let categoryBtnHtml;
+      if (transferTargetName) {
+        categoryBtnHtml = `
+          <button type="button" class="cat-cell-btn transfer" data-action="pick-category" data-tx-id="${escapeHtml(tx.id)}" title="${escapeHtml(`Transfer with ${transferTargetName}`)}">
+            <svg><use href="#i-transfer" /></svg>
+            <span>Transfer: ${escapeHtml(transferTargetName)}</span>
+          </button>
+        `;
+      } else {
+        categoryBtnHtml = `
+          <button type="button" class="cat-cell-btn ${env ? '' : 'uncategorized'}" data-action="pick-category" data-tx-id="${escapeHtml(tx.id)}">
+            <span>${env ? escapeHtml(env.name) : 'Categorize'}</span>
+          </button>
+        `;
+      }
+
+      const actionsHtml = tx.is_manual
+        ? `
+          <div class="tx-row-actions">
+            <button type="button" class="icon-btn tx-action-btn" data-action="edit-tx" data-tx-id="${escapeHtml(tx.id)}" title="Edit transaction">
+              <svg><use href="#i-pencil" /></svg>
+            </button>
+            <button type="button" class="icon-btn tx-action-btn danger" data-action="delete-tx" data-tx-id="${escapeHtml(tx.id)}" title="Delete transaction">
+              <svg><use href="#i-trash" /></svg>
+            </button>
+          </div>
+        `
+        : '';
+
       return `
         <tr data-tx-id="${escapeHtml(tx.id)}">
           <td class="rc-date">${escapeHtml(fmtDate(tx.date))}</td>
           <td class="rc-payee ${isStarting ? 'payee-starting' : ''}" title="${escapeHtml(tx.payee)}">${escapeHtml(tx.payee || '')}${acctTag}</td>
           <td class="rc-notes" title="${escapeHtml(tx.notes)}">${escapeHtml(tx.notes || '')}</td>
-          <td class="rc-category rc-category-cell">
-            <button type="button" class="cat-cell-btn ${env ? '' : 'uncategorized'}" data-action="pick-category" data-tx-id="${escapeHtml(tx.id)}">
-              <span>${env ? escapeHtml(env.name) : 'Categorize'}</span>
-            </button>
-          </td>
+          <td class="rc-category rc-category-cell">${categoryBtnHtml}</td>
           <td class="rc-amt num">${payment}</td>
           <td class="rc-amt rc-deposit num">${deposit}</td>
           <td class="rc-amt rc-balance num" style="${bal < 0 ? 'color: var(--red)' : ''}">${fmt(bal)}</td>
+          <td class="rc-actions">${actionsHtml}</td>
         </tr>
       `;
     })
@@ -1170,18 +1336,49 @@ function closeCategoryPicker() {
 
 function renderPickerList(query, currentEnvelopeId = undefined) {
   const tx = state.dashboard?.transactions.find((t) => t.id === picker.txId);
-  const selectedId = currentEnvelopeId !== undefined ? currentEnvelopeId : tx?.envelope_id ?? null;
+  const currentTransferAcctId = tx?.transfer_account_id ?? null;
+  const selectedId =
+    currentTransferAcctId !== null
+      ? null
+      : currentEnvelopeId !== undefined
+        ? currentEnvelopeId
+        : tx?.envelope_id ?? null;
   const q = query.trim().toLowerCase();
   const groups = groupEnvelopes(state.dashboard?.envelopes ?? []);
+  const accounts = getAccountsList();
 
   const items = [];
   const html = [];
 
   if (!q || 'uncategorized'.includes(q)) {
-    items.push({ id: null });
+    const isSelected = currentTransferAcctId === null && selectedId === null;
+    items.push({ type: 'uncategorized', id: null });
     html.push(
-      `<div class="cp-item cp-special ${selectedId === null ? 'selected' : ''}" data-idx="${items.length - 1}">Uncategorized</div>`,
+      `<div class="cp-item cp-special ${isSelected ? 'selected' : ''}" data-idx="${items.length - 1}">Uncategorized</div>`,
     );
+  }
+
+  // Transfer options to any other open account
+  const otherAccounts = tx?.account_id
+    ? accounts.filter((a) => a.id !== tx.account_id)
+    : [];
+  const matchingTransfers = otherAccounts.filter((a) => {
+    if (!q) return true;
+    const text = `transfer transfer to ${a.name} transfer from ${a.name}`.toLowerCase();
+    return text.includes(q);
+  });
+
+  if (matchingTransfers.length > 0) {
+    html.push('<div class="cp-group">Transfer</div>');
+    for (const acc of matchingTransfers) {
+      items.push({ type: 'transfer', accountId: acc.id, accountName: acc.name });
+      const isSelected = currentTransferAcctId === acc.id;
+      const dirWord = tx && tx.amount < 0 ? 'to' : 'from';
+      const label = `Transfer ${dirWord} ${acc.name}`;
+      html.push(
+        `<div class="cp-item cp-transfer ${isSelected ? 'selected' : ''}" data-idx="${items.length - 1}" title="${escapeHtml(`Move balance ${dirWord} ${acc.name} without affecting budget`)}"><span class="cp-transfer-label"><svg><use href="#i-transfer" /></svg><span class="cp-item-name">${escapeHtml(label)}</span></span><span class="cp-item-bal num">${fmt(acc.balance)}</span></div>`,
+      );
+    }
   }
 
   for (const group of groups) {
@@ -1192,29 +1389,36 @@ function renderPickerList(query, currentEnvelopeId = undefined) {
     if (matching.length === 0) continue;
     html.push(`<div class="cp-group">${escapeHtml(group.name)}</div>`);
     for (const env of matching) {
-      items.push({ id: env.id });
+      items.push({ type: 'envelope', id: env.id });
       const balHtml = env.is_income
         ? ''
         : `<span class="cp-item-bal num ${balanceClass(env.remaining_amount)}">${fmt(env.remaining_amount)}</span>`;
       const tooltip = env.is_income
         ? env.name
         : `${env.name} — ${fmt(env.remaining_amount)} left`;
+      const isSelected = currentTransferAcctId === null && selectedId === env.id;
       html.push(
-        `<div class="cp-item ${selectedId === env.id ? 'selected' : ''}" data-idx="${items.length - 1}" title="${escapeHtml(tooltip)}"><span class="cp-item-name">${escapeHtml(env.name)}</span>${balHtml}</div>`,
+        `<div class="cp-item ${isSelected ? 'selected' : ''}" data-idx="${items.length - 1}" title="${escapeHtml(tooltip)}"><span class="cp-item-name">${escapeHtml(env.name)}</span>${balHtml}</div>`,
       );
     }
   }
 
   if (items.length === 0) {
-    html.push('<div class="cp-empty">No matching categories</div>');
+    html.push('<div class="cp-empty">No matching categories or accounts</div>');
   }
 
   picker.items = items;
   if (q) {
-    const firstReal = items.findIndex((it) => it.id !== null);
+    const firstReal = items.findIndex((it) => it.type !== 'uncategorized');
     picker.highlight = firstReal >= 0 ? firstReal : 0;
   } else {
-    const selIdx = items.findIndex((it) => it.id === selectedId);
+    const selIdx = items.findIndex((it) =>
+      currentTransferAcctId
+        ? it.type === 'transfer' && it.accountId === currentTransferAcctId
+        : it.type === 'envelope'
+          ? it.id === selectedId
+          : it.type === 'uncategorized' && selectedId === null,
+    );
     picker.highlight = selIdx >= 0 ? selIdx : 0;
   }
 
@@ -1238,14 +1442,27 @@ async function selectPickerItem(idx) {
   closeCategoryPicker();
 
   const tx = state.dashboard?.transactions.find((t) => t.id === txId);
-  if (tx && tx.envelope_id === item.id) return;
+  if (tx) {
+    if (item.type === 'transfer' && tx.transfer_account_id === item.accountId) return;
+    if (item.type === 'envelope' && !tx.transfer_account_id && tx.envelope_id === item.id) return;
+    if (item.type === 'uncategorized' && !tx.transfer_account_id && tx.envelope_id === null) return;
+  }
+
+  const payload =
+    item.type === 'transfer'
+      ? { transfer_account_id: item.accountId }
+      : { envelope_id: item.type === 'envelope' ? item.id : null, transfer_account_id: null };
 
   try {
     await apiFetch(`/api/transactions/${encodeURIComponent(txId)}`, {
       method: 'PATCH',
-      body: JSON.stringify({ envelope_id: item.id }),
+      body: JSON.stringify(payload),
     });
+    await loadConfig();
     await loadDashboard(state.selectedPeriodId);
+    if (item.type === 'transfer') {
+      showToast(`Transferred with ${item.accountName} (budget unchanged).`, 'success');
+    }
   } catch (err) {
     showToast(err.message, 'error');
   }
@@ -1380,6 +1597,218 @@ function openEnvelopeModal(envelopeId, presetGroup = '') {
 
   els.envelopeModal.showModal();
   els.envelopeEditName.focus();
+}
+
+/* ---------- Account modal ---------- */
+function openAccountModal(accountId = null) {
+  closeCategoryPicker();
+  closeMonthPicker();
+
+  if (accountId === null) {
+    els.accountModalTitle.textContent = 'New account';
+    els.accountFormId.value = '';
+    els.accountFormName.value = '';
+    els.accountStartingBalance.value = '0.00';
+    els.accountStartingDate.value = todayIso();
+    els.accountStartingFields.hidden = false;
+    els.accountStartingHint.hidden = false;
+    els.deleteAccountBtn.hidden = true;
+  } else {
+    const acc = getAccountsList().find((a) => a.id === accountId);
+    if (!acc || !acc.is_manual) return;
+    els.accountModalTitle.textContent = `Edit ${acc.name}`;
+    els.accountFormId.value = acc.id;
+    els.accountFormName.value = acc.name;
+    els.accountStartingFields.hidden = true;
+    els.accountStartingHint.hidden = true;
+    els.deleteAccountBtn.hidden = false;
+  }
+
+  els.accountModal.showModal();
+  els.accountFormName.focus();
+}
+
+/* ---------- Transaction modal ---------- */
+let txModalType = 'payment'; // 'payment' | 'deposit' | 'transfer'
+
+function populateTxTransferTargets(preferredTargetId = '') {
+  const accounts = getAccountsList();
+  const sourceId = els.txFormAccount.value;
+  const targets = accounts.filter((a) => a.id !== sourceId);
+  els.txFormTransferAccount.innerHTML = targets
+    .map(
+      (a) =>
+        `<option value="${escapeHtml(a.id)}" ${a.id === preferredTargetId ? 'selected' : ''}>${escapeHtml(a.name)}</option>`,
+    )
+    .join('');
+
+  if (txModalType === 'transfer') {
+    const targetName = targets.find((a) => a.id === els.txFormTransferAccount.value)?.name || '';
+    els.txFormPayee.placeholder = targetName ? `Transfer to ${targetName}` : 'Optional';
+  }
+}
+
+function setTxModalType(type) {
+  const accounts = getAccountsList();
+  if (type === 'transfer' && accounts.length < 2) {
+    showToast('Add a second account first to record transfers.', 'info');
+    return;
+  }
+  txModalType = type;
+  els.txTypeBtns.forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.txType === type);
+    if (btn.dataset.txType === 'transfer') {
+      btn.disabled = accounts.length < 2;
+    }
+  });
+
+  const isTransfer = type === 'transfer';
+  els.txTransferTargetWrap.hidden = !isTransfer;
+  els.txCategoryWrap.hidden = isTransfer;
+  els.txFormAccountLabel.textContent = isTransfer ? 'From account' : 'Account';
+  els.txFormPayee.required = !isTransfer;
+  if (isTransfer) {
+    populateTxTransferTargets(els.txFormTransferAccount.value);
+  } else {
+    els.txFormPayee.placeholder = type === 'deposit' ? 'e.g. Refund or friend' : 'e.g. Albert Heijn';
+  }
+}
+
+function populateTxCategories(selectedEnvelopeId = null) {
+  const groups = groupEnvelopes(state.dashboard?.envelopes ?? []);
+  const parts = ['<option value="">Uncategorized</option>'];
+  for (const group of groups) {
+    const opts = group.envelopes
+      .map(
+        (env) =>
+          `<option value="${env.id}" ${env.id === selectedEnvelopeId ? 'selected' : ''}>${escapeHtml(env.name)}</option>`,
+      )
+      .join('');
+    parts.push(`<optgroup label="${escapeHtml(group.name)}">${opts}</optgroup>`);
+  }
+  els.txFormCategory.innerHTML = parts.join('');
+}
+
+function defaultDateForCurrentPeriod() {
+  const today = todayIso();
+  const period = state.dashboard?.period;
+  if (!period) return today;
+  if (today >= period.start_date && today <= period.end_date) return today;
+  return period.end_date;
+}
+
+function openTxModal(txId = null) {
+  closeCategoryPicker();
+  closeMonthPicker();
+
+  const accounts = getAccountsList();
+  if (accounts.length === 0) {
+    showToast('Add an account first.', 'info');
+    return;
+  }
+
+  const tx = txId ? state.dashboard?.transactions.find((t) => t.id === txId) ?? null : null;
+  if (txId && (!tx || !tx.is_manual)) return;
+
+  // Populate account dropdown
+  const scopedAcct =
+    !tx && state.selectedAccountId !== 'all'
+      ? accounts.find((a) => a.id === state.selectedAccountId) ?? null
+      : null;
+
+  let defaultAcctId;
+  if (tx) {
+    defaultAcctId = tx.account_id || accounts[0].id;
+  } else if (scopedAcct) {
+    defaultAcctId = scopedAcct.id;
+  } else {
+    defaultAcctId = accounts.find((a) => a.is_manual)?.id || accounts[0].id;
+  }
+
+  els.txAccountWrap.hidden = Boolean(scopedAcct);
+
+  els.txFormAccount.innerHTML = accounts
+    .map(
+      (a) =>
+        `<option value="${escapeHtml(a.id)}" ${a.id === defaultAcctId ? 'selected' : ''}>${escapeHtml(a.name)}</option>`,
+    )
+    .join('');
+
+  populateTxCategories(tx?.envelope_id ?? null);
+
+  if (tx) {
+    els.txModalTitle.textContent = 'Edit transaction';
+    els.txFormId.value = tx.id;
+    els.txFormDate.value = tx.date;
+    els.txFormPayee.value = tx.payee || '';
+    els.txFormNotes.value = tx.notes || '';
+    els.txFormAmount.value = centsToInput(Math.abs(tx.amount));
+    els.deleteTxBtn.hidden = false;
+
+    if (tx.transfer_account_id) {
+      // If editing the receiving leg (positive amount), show source/target consistently from From -> To
+      if (tx.amount > 0) {
+        els.txFormAccount.value = tx.transfer_account_id;
+        setTxModalType('transfer');
+        populateTxTransferTargets(tx.account_id || '');
+      } else {
+        setTxModalType('transfer');
+        populateTxTransferTargets(tx.transfer_account_id);
+      }
+    } else {
+      setTxModalType(tx.amount > 0 ? 'deposit' : 'payment');
+    }
+  } else {
+    els.txModalTitle.textContent = scopedAcct
+      ? `Add transaction — ${scopedAcct.name}`
+      : 'Add transaction';
+    els.txFormId.value = '';
+    els.txFormDate.value = defaultDateForCurrentPeriod();
+    els.txFormPayee.value = '';
+    els.txFormNotes.value = '';
+    els.txFormAmount.value = '';
+    els.deleteTxBtn.hidden = true;
+    setTxModalType('payment');
+    populateTxTransferTargets();
+  }
+
+  els.txModal.showModal();
+  if (tx) {
+    els.txFormAmount.focus();
+    els.txFormAmount.select();
+  } else {
+    els.txFormPayee.focus();
+  }
+}
+
+async function handleDeleteTransaction(txId) {
+  const tx = state.dashboard?.transactions.find((t) => t.id === txId);
+  if (!tx || !tx.is_manual) return;
+
+  const isTransfer = isTransferTx(tx);
+  const msg = isTransfer
+    ? `Delete this transfer (${fmt(Math.abs(tx.amount))})? If the other side is synced from your bank, it will be unlinked and marked uncategorized.`
+    : `Delete "${tx.payee || 'transaction'}" (${fmt(Math.abs(tx.amount))})?`;
+
+  if (!window.confirm(msg)) return;
+
+  try {
+    const res = await apiFetch(`/api/transactions/${encodeURIComponent(txId)}`, {
+      method: 'DELETE',
+    });
+    if (els.txModal.open) els.txModal.close();
+    await loadConfig();
+    await loadDashboard(state.selectedPeriodId);
+    if (res?.unlinkedId) {
+      showToast('Transfer removed. Bank transaction is now uncategorized.', 'info');
+    } else if (isTransfer) {
+      showToast('Transfer deleted.', 'info');
+    } else {
+      showToast('Transaction deleted.', 'info');
+    }
+  } catch (err) {
+    showToast(err.message, 'error');
+  }
 }
 
 /* ---------- Sync & import ---------- */
@@ -1541,15 +1970,71 @@ document.addEventListener('mousedown', (e) => {
 els.editPeriodBtn.addEventListener('click', () => openPeriodModal('edit', 'end'));
 els.copyPrevBudgetBtn.addEventListener('click', async () => {
   if (state.selectedPeriodId === null) return;
+  if (state.copyPreview && state.copyPreview.periodId === state.selectedPeriodId) {
+    state.copyPreview = null;
+    renderBudget();
+    return;
+  }
+  try {
+    const preview = await apiFetch(
+      `/api/periods/${state.selectedPeriodId}/copy-previous-budget/preview`,
+    );
+    state.copyPreview = {
+      periodId: state.selectedPeriodId,
+      previous_period: preview.previous_period,
+      itemsByEnvId: new Map(preview.items.map((item) => [item.envelope_id, item.previous_amount])),
+    };
+    renderBudget();
+  } catch (err) {
+    showToast(err.message, 'error');
+  }
+});
+
+els.copyPreviewNoBtn.addEventListener('click', () => {
+  state.copyPreview = null;
+  renderBudget();
+});
+
+els.copyPreviewYesBtn.addEventListener('click', async () => {
+  if (state.selectedPeriodId === null || state.copyApplying) return;
+  state.copyApplying = true;
+  els.copyPreviewYesBtn.disabled = true;
+  els.copyPreviewNoBtn.disabled = true;
   try {
     const res = await apiFetch(`/api/periods/${state.selectedPeriodId}/copy-previous-budget`, {
       method: 'POST',
     });
+    const prevName = state.copyPreview?.previous_period?.name || 'previous period';
+    state.copyPreview = null;
     await loadDashboard(state.selectedPeriodId);
-    showToast(`Copied budgeted amounts for ${res.updatedCount} categories from previous period.`, 'success');
+    showToast(`Copied budgeted amounts for ${res.updatedCount} categories from ${prevName}.`, 'success');
   } catch (err) {
     showToast(err.message, 'error');
+  } finally {
+    state.copyApplying = false;
+    if (state.copyPreview) {
+      els.copyPreviewYesBtn.disabled = false;
+      els.copyPreviewNoBtn.disabled = false;
+    }
   }
+});
+
+document.addEventListener('keydown', (e) => {
+  if (e.key !== 'Escape' || !state.copyPreview) return;
+  const tag = document.activeElement?.tagName;
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+  if (
+    els.periodModal.open ||
+    els.envelopeModal.open ||
+    els.accountModal.open ||
+    els.txModal.open ||
+    !els.catPicker.hidden ||
+    !els.monthPicker.hidden
+  ) {
+    return;
+  }
+  state.copyPreview = null;
+  renderBudget();
 });
 els.agendaEditDatesBtn.addEventListener('click', () => openPeriodModal('edit', 'end'));
 els.periodStart.addEventListener('input', updateLinkAdjacentPreview);
@@ -1607,14 +2092,33 @@ els.budgetTbody.addEventListener('click', (e) => {
 
 // Register interactions
 els.txTbody.addEventListener('click', (e) => {
-  const btn = e.target.closest('[data-action="pick-category"]');
-  if (!btn) return;
-  if (picker.anchor === btn) {
-    closeCategoryPicker();
-    return;
+  const actionEl = e.target.closest('[data-action]');
+  if (!actionEl) return;
+  const action = actionEl.dataset.action;
+  const txId = actionEl.dataset.txId;
+  if (!txId) return;
+
+  if (action === 'pick-category') {
+    if (picker.anchor === actionEl) {
+      closeCategoryPicker();
+      return;
+    }
+    openCategoryPicker(actionEl, txId);
+  } else if (action === 'edit-tx') {
+    openTxModal(txId);
+  } else if (action === 'delete-tx') {
+    handleDeleteTransaction(txId);
   }
-  openCategoryPicker(btn, btn.dataset.txId);
 });
+
+// Account & manual transaction buttons
+els.addAccountBtn.addEventListener('click', () => openAccountModal(null));
+els.editAccountBtn.addEventListener('click', () => {
+  if (state.selectedAccountId && state.selectedAccountId !== 'all') {
+    openAccountModal(state.selectedAccountId);
+  }
+});
+els.addTxBtn.addEventListener('click', () => openTxModal(null));
 
 els.filterAllBtn.addEventListener('click', () => {
   state.txFilter = 'all';
@@ -1803,6 +2307,206 @@ els.deleteEnvelopeBtn.addEventListener('click', async () => {
   } catch (err) {
     showToast(err.message, 'error');
   }
+});
+
+// Account modal
+els.closeAccountModal.addEventListener('click', () => els.accountModal.close());
+els.cancelAccountBtn.addEventListener('click', () => els.accountModal.close());
+
+els.accountForm.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const id = els.accountFormId.value;
+  const name = els.accountFormName.value.trim();
+  if (!name) {
+    showToast('Enter an account name.', 'error');
+    return;
+  }
+
+  try {
+    if (id) {
+      await apiFetch(`/api/accounts/${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ name }),
+      });
+      els.accountModal.close();
+      await loadConfig();
+      if (state.selectedPeriodId !== null) await loadDashboard(state.selectedPeriodId);
+      else renderAll();
+      showToast(`Renamed account to "${name}".`, 'success');
+    } else {
+      const startCents = parseMoneyToCents(els.accountStartingBalance.value, {
+        allowEmpty: true,
+        allowNegative: true,
+      });
+      if (startCents === null) {
+        showToast('Enter a valid starting balance (e.g. 0.00 or 150.00).', 'error');
+        return;
+      }
+      const res = await apiFetch('/api/accounts', {
+        method: 'POST',
+        body: JSON.stringify({
+          name,
+          starting_balance: startCents,
+          starting_date: els.accountStartingDate.value || todayIso(),
+        }),
+      });
+      els.accountModal.close();
+      state.selectedAccountId = res.account.id;
+      state.txFilter = 'all';
+      state.selectedEnvelopeFilterId = null;
+      await loadConfig();
+      await refreshPeriods(state.selectedPeriodId);
+      navigate('account');
+      showToast(`Added account "${res.account.name}".`, 'success');
+    }
+  } catch (err) {
+    showToast(err.message, 'error');
+  }
+});
+
+els.deleteAccountBtn.addEventListener('click', async () => {
+  const id = els.accountFormId.value;
+  if (!id) return;
+  const acc = getAccountsList().find((a) => a.id === id);
+  const label = acc ? `"${acc.name}"` : 'this account';
+  if (
+    !window.confirm(
+      `Delete ${label} and all its manual transactions? Any synced bank transfers linked to it will become uncategorized.`,
+    )
+  ) {
+    return;
+  }
+  try {
+    await apiFetch(`/api/accounts/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    els.accountModal.close();
+    state.selectedAccountId = 'all';
+    await loadConfig();
+    if (state.selectedPeriodId !== null) await loadDashboard(state.selectedPeriodId);
+    else renderAll();
+    showToast(`Deleted account ${label}.`, 'info');
+  } catch (err) {
+    showToast(err.message, 'error');
+  }
+});
+
+// Transaction modal
+els.closeTxModal.addEventListener('click', () => els.txModal.close());
+els.cancelTxBtn.addEventListener('click', () => els.txModal.close());
+
+els.txTypeBtns.forEach((btn) => {
+  btn.addEventListener('click', () => setTxModalType(btn.dataset.txType));
+});
+
+els.txFormAccount.addEventListener('change', () => {
+  if (txModalType === 'transfer') {
+    populateTxTransferTargets(els.txFormTransferAccount.value);
+  }
+});
+
+els.txFormTransferAccount.addEventListener('change', () => {
+  if (txModalType === 'transfer') {
+    const accounts = getAccountsList();
+    const targetName = accounts.find((a) => a.id === els.txFormTransferAccount.value)?.name || '';
+    els.txFormPayee.placeholder = targetName ? `Transfer to ${targetName}` : 'Optional';
+  }
+});
+
+els.txForm.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const id = els.txFormId.value;
+  const absCents = parseMoneyToCents(els.txFormAmount.value, { allowEmpty: false });
+  if (absCents === null || absCents <= 0) {
+    showToast('Enter a valid amount greater than 0 (e.g. 12.50).', 'error');
+    return;
+  }
+
+  const date = els.txFormDate.value;
+  const notes = els.txFormNotes.value.trim();
+  const payee = els.txFormPayee.value.trim();
+
+  let payload;
+  if (txModalType === 'transfer') {
+    const fromAccountId = els.txFormAccount.value;
+    const toAccountId = els.txFormTransferAccount.value;
+    if (!fromAccountId || !toAccountId || fromAccountId === toAccountId) {
+      showToast('Choose two different accounts for the transfer.', 'error');
+      return;
+    }
+
+    // If editing the receiving leg of an existing transfer, keep sign/direction aligned
+    const existingTx = id ? state.dashboard?.transactions.find((t) => t.id === id) : null;
+    if (existingTx && existingTx.transfer_account_id && existingTx.amount > 0) {
+      // User saw From = original transfer_account_id, To = existingTx.account_id
+      payload = {
+        account_id: toAccountId,
+        transfer_account_id: fromAccountId,
+        date,
+        amount: absCents,
+        notes,
+      };
+      if (payee) payload.payee = payee;
+    } else {
+      payload = {
+        account_id: fromAccountId,
+        transfer_account_id: toAccountId,
+        date,
+        amount: -absCents,
+        notes,
+      };
+      if (payee) payload.payee = payee;
+    }
+  } else {
+    if (!payee) {
+      showToast('Enter a payee.', 'error');
+      return;
+    }
+    const rawCat = els.txFormCategory.value;
+    payload = {
+      account_id: els.txFormAccount.value,
+      date,
+      payee,
+      notes,
+      amount: txModalType === 'deposit' ? absCents : -absCents,
+      envelope_id: rawCat ? Number(rawCat) : null,
+      transfer_account_id: null,
+    };
+  }
+
+  try {
+    let savedTx;
+    if (id) {
+      const res = await apiFetch(`/api/transactions/${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      });
+      savedTx = res.transaction;
+    } else {
+      const res = await apiFetch('/api/transactions', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      });
+      savedTx = res.transaction;
+    }
+    els.txModal.close();
+    await loadConfig();
+    const targetPeriodId = savedTx?.period_id ?? state.selectedPeriodId;
+    await refreshPeriods(targetPeriodId);
+    showToast(
+      id
+        ? 'Transaction updated.'
+        : txModalType === 'transfer'
+          ? 'Transfer recorded.'
+          : 'Transaction added.',
+      'success',
+    );
+  } catch (err) {
+    showToast(err.message, 'error');
+  }
+});
+
+els.deleteTxBtn.addEventListener('click', () => {
+  const id = els.txFormId.value;
+  if (id) handleDeleteTransaction(id);
 });
 
 /* ---------- Boot ---------- */

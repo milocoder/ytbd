@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import type Database from 'better-sqlite3';
 import type {
   ActualAccountSummary,
@@ -50,8 +51,39 @@ export interface AccountSummary {
   name: string;
   offbudget: boolean;
   closed: boolean;
+  is_manual: boolean;
   balance: number;
   opening_balance: number;
+}
+
+export interface CreateAccountInput {
+  name: string;
+  starting_balance?: number; // integer cents (positive, negative, or 0)
+  starting_date?: string; // ISO YYYY-MM-DD
+}
+
+export interface UpdateAccountInput {
+  name?: string;
+}
+
+export interface CreateTransactionInput {
+  account_id: string;
+  date: string; // ISO YYYY-MM-DD
+  payee?: string;
+  notes?: string;
+  amount: number; // integer cents (negative = payment, positive = deposit; non-zero)
+  envelope_id?: number | null;
+  transfer_account_id?: string | null;
+}
+
+export interface UpdateTransactionInput {
+  envelope_id?: number | null;
+  transfer_account_id?: string | null;
+  account_id?: string;
+  date?: string;
+  payee?: string;
+  notes?: string;
+  amount?: number;
 }
 
 export interface DayActivity {
@@ -87,6 +119,27 @@ export interface UpdatePeriodInput {
   end_date?: string;
   allocated_income?: number;
   linkAdjacent?: boolean;
+}
+
+export interface CopyPreviousBudgetPreviewItem {
+  envelope_id: number;
+  current_amount: number;
+  previous_amount: number;
+  changed: boolean;
+}
+
+export interface CopyPreviousBudgetPreview {
+  previous_period: {
+    id: number;
+    name: string;
+    start_date: string;
+    end_date: string;
+  };
+  items: CopyPreviousBudgetPreviewItem[];
+  total_current: number;
+  total_proposed: number;
+  changed_count: number;
+  matched_count: number;
 }
 
 export interface UpdatePeriodResult {
@@ -222,6 +275,21 @@ function assertNonNegativeCents(value: unknown, fieldName: string): number {
   return value;
 }
 
+function assertIntegerCents(value: unknown, fieldName: string): number {
+  if (typeof value !== 'number' || !Number.isInteger(value)) {
+    throw new ValidationError(`${fieldName} must be an integer (cents).`);
+  }
+  return value;
+}
+
+function assertNonZeroCents(value: unknown, fieldName: string): number {
+  const cents = assertIntegerCents(value, fieldName);
+  if (cents === 0) {
+    throw new ValidationError(`${fieldName} must be non-zero.`);
+  }
+  return cents;
+}
+
 export function formatIsoDateLocal(date: Date): string {
   const y = date.getFullYear();
   const m = String(date.getMonth() + 1).padStart(2, '0');
@@ -261,7 +329,7 @@ export class BudgetService {
   getAccountsSummary(periodStartDate?: string): AccountSummary[] {
     const accounts = this.db
       .prepare(
-        'SELECT id, name, offbudget, closed, sort_order FROM accounts WHERE closed = 0 ORDER BY sort_order ASC, name ASC',
+        'SELECT id, name, offbudget, closed, sort_order, is_manual FROM accounts WHERE closed = 0 ORDER BY is_manual ASC, sort_order ASC, name ASC',
       )
       .all() as AccountRecord[];
 
@@ -291,6 +359,7 @@ export class BudgetService {
         name: acc.name,
         offbudget: Boolean(acc.offbudget),
         closed: Boolean(acc.closed),
+        is_manual: Boolean(acc.is_manual),
         balance: balancesByAcct.get(acc.id) ?? 0,
         opening_balance: openingByAcct.get(acc.id) ?? 0,
       }));
@@ -305,10 +374,204 @@ export class BudgetService {
         name: info.name || 'Bank account',
         offbudget: false,
         closed: false,
+        is_manual: false,
         balance: info.balance,
         opening_balance: info.opening_balance,
       },
     ];
+  }
+
+  private getOpenAccountInternal(accountId: string): AccountRecord {
+    if (typeof accountId !== 'string' || !accountId.trim()) {
+      throw new ValidationError('account_id is required.');
+    }
+    const acc = this.db
+      .prepare(
+        'SELECT id, name, offbudget, closed, sort_order, is_manual FROM accounts WHERE id = ? AND closed = 0',
+      )
+      .get(accountId.trim()) as AccountRecord | undefined;
+    if (!acc) {
+      throw new NotFoundError(`Account "${accountId}" not found.`);
+    }
+    return acc;
+  }
+
+  private getTransactionByIdInternal(transactionId: string): Transaction | undefined {
+    return this.db
+      .prepare(
+        `
+        SELECT id, imported_id, period_id, envelope_id, account_id, account_name, date, payee, notes, amount, actual_category, is_manual, transfer_id, transfer_account_id
+        FROM transactions
+        WHERE id = ?
+        `,
+      )
+      .get(transactionId) as Transaction | undefined;
+  }
+
+  private ensurePeriodIdForDateInternal(isoDate: string): number {
+    const existing = this.db
+      .prepare(
+        `
+        SELECT id FROM periods
+        WHERE start_date <= ? AND ? <= end_date
+        ORDER BY start_date DESC, id DESC
+        LIMIT 1
+        `,
+      )
+      .get(isoDate, isoDate) as { id: number } | undefined;
+    if (existing) return existing.id;
+
+    const period = this.ensurePeriodForMonth(paycheckMonthKeyForDate(isoDate));
+    return period.id;
+  }
+
+  createAccount(input: CreateAccountInput): {
+    account: AccountSummary;
+    startingTransaction: Transaction | null;
+  } {
+    const name = assertNonEmptyName(input.name, 'name');
+    const startingBalance =
+      input.starting_balance !== undefined
+        ? assertIntegerCents(input.starting_balance, 'starting_balance')
+        : 0;
+    const startingDate =
+      input.starting_date !== undefined && input.starting_date !== ''
+        ? assertIsoDate(input.starting_date, 'starting_date')
+        : formatIsoDateLocal(new Date());
+
+    const duplicate = this.db
+      .prepare('SELECT id FROM accounts WHERE closed = 0 AND LOWER(TRIM(name)) = LOWER(TRIM(?))')
+      .get(name) as { id: string } | undefined;
+    if (duplicate) {
+      throw new ValidationError(`An account named "${name}" already exists.`);
+    }
+
+    const accountId = `manual-acct-${crypto.randomUUID()}`;
+
+    const startingTxId = this.db.transaction(() => {
+      const maxSort = this.db
+        .prepare('SELECT COALESCE(MAX(sort_order), -1) AS max_sort FROM accounts')
+        .get() as { max_sort: number };
+
+      this.db
+        .prepare(
+          'INSERT INTO accounts (id, name, offbudget, closed, sort_order, is_manual) VALUES (?, ?, 0, 0, ?, 1)',
+        )
+        .run(accountId, name, maxSort.max_sort + 1);
+
+      if (startingBalance === 0) return null;
+
+      const periodId = this.ensurePeriodIdForDateInternal(startingDate);
+      const startEnv = this.db
+        .prepare(
+          `
+          SELECT id FROM envelopes
+          WHERE period_id = ? AND is_income = 1
+            AND (category_key = 'starting balances' OR LOWER(TRIM(name)) = 'starting balances')
+          LIMIT 1
+          `,
+        )
+        .get(periodId) as { id: number } | undefined;
+
+      const txId = `manual-tx-${crypto.randomUUID()}`;
+      this.db
+        .prepare(
+          `
+          INSERT INTO transactions (
+            id, imported_id, period_id, envelope_id, account_id, account_name,
+            date, payee, notes, amount, actual_category, is_manual, transfer_id, transfer_account_id
+          )
+          VALUES (?, NULL, ?, ?, ?, ?, ?, 'Starting Balance', '', ?, 'Starting Balances', 1, NULL, NULL)
+          `,
+        )
+        .run(txId, periodId, startEnv?.id ?? null, accountId, name, startingDate, startingBalance);
+
+      return txId;
+    })();
+
+    const account = this.getAccountsSummary().find((a) => a.id === accountId)!;
+    const startingTransaction = startingTxId
+      ? (this.getTransactionByIdInternal(startingTxId) ?? null)
+      : null;
+
+    return { account, startingTransaction };
+  }
+
+  updateAccount(accountId: string, input: UpdateAccountInput): AccountSummary {
+    const existing = this.getOpenAccountInternal(accountId);
+    if (!existing.is_manual) {
+      throw new ValidationError('Only manual accounts can be renamed here.');
+    }
+
+    const name = input.name !== undefined ? assertNonEmptyName(input.name, 'name') : existing.name;
+    const duplicate = this.db
+      .prepare(
+        'SELECT id FROM accounts WHERE closed = 0 AND id <> ? AND LOWER(TRIM(name)) = LOWER(TRIM(?))',
+      )
+      .get(existing.id, name) as { id: string } | undefined;
+    if (duplicate) {
+      throw new ValidationError(`An account named "${name}" already exists.`);
+    }
+
+    this.db.transaction(() => {
+      this.db.prepare('UPDATE accounts SET name = ? WHERE id = ?').run(name, existing.id);
+      this.db
+        .prepare('UPDATE transactions SET account_name = ? WHERE account_id = ?')
+        .run(name, existing.id);
+
+      // Update auto-generated transfer payees pointing to this account
+      if (name !== existing.name) {
+        this.db
+          .prepare(
+            'UPDATE transactions SET payee = ? WHERE transfer_account_id = ? AND is_manual = 1 AND payee = ?',
+          )
+          .run(`Transfer to ${name}`, existing.id, `Transfer to ${existing.name}`);
+        this.db
+          .prepare(
+            'UPDATE transactions SET payee = ? WHERE transfer_account_id = ? AND is_manual = 1 AND payee = ?',
+          )
+          .run(`Transfer from ${name}`, existing.id, `Transfer from ${existing.name}`);
+      }
+    })();
+
+    return this.getAccountsSummary().find((a) => a.id === existing.id)!;
+  }
+
+  deleteAccount(accountId: string): void {
+    const existing = this.getOpenAccountInternal(accountId);
+    if (!existing.is_manual) {
+      throw new ValidationError('Only manual accounts can be deleted.');
+    }
+
+    this.db.transaction(() => {
+      const acctTxs = this.db
+        .prepare('SELECT id, transfer_id FROM transactions WHERE account_id = ?')
+        .all(existing.id) as Array<{ id: string; transfer_id: string | null }>;
+
+      const unlinkStmt = this.db.prepare(
+        'UPDATE transactions SET transfer_id = NULL, transfer_account_id = NULL WHERE id = ?',
+      );
+      const deleteTxStmt = this.db.prepare('DELETE FROM transactions WHERE id = ?');
+
+      for (const tx of acctTxs) {
+        if (!tx.transfer_id) continue;
+        const other = this.getTransactionByIdInternal(tx.transfer_id);
+        if (!other || other.account_id === existing.id) continue;
+        if (other.is_manual) {
+          deleteTxStmt.run(other.id);
+        } else {
+          unlinkStmt.run(other.id);
+        }
+      }
+
+      this.db.prepare('DELETE FROM transactions WHERE account_id = ?').run(existing.id);
+      this.db
+        .prepare(
+          'UPDATE transactions SET transfer_id = NULL, transfer_account_id = NULL WHERE transfer_account_id = ?',
+        )
+        .run(existing.id);
+      this.db.prepare('DELETE FROM accounts WHERE id = ?').run(existing.id);
+    })();
   }
 
   getAccountInfo(periodStartDate?: string): AccountInfo {
@@ -477,6 +740,72 @@ export class BudgetService {
       created.push(this.ensurePeriodForMonth(key));
     }
     return created;
+  }
+
+  previewCopyPreviousPeriodBudget(periodId: number): CopyPreviousBudgetPreview {
+    const target = this.getPeriod(periodId);
+    const prev = this.findAdjacentPeriodInternal(target, 'prev');
+    if (!prev) {
+      throw new NotFoundError('No previous period found to copy budgeted amounts from.');
+    }
+
+    const prevEnvs = this.db
+      .prepare(
+        'SELECT name, category_key, assigned_amount FROM envelopes WHERE period_id = ? AND is_income = 0',
+      )
+      .all(prev.id) as Array<{ name: string; category_key: string; assigned_amount: number }>;
+    const prevMap = new Map(
+      prevEnvs.map((e) => [e.category_key || normalizeNameKey(e.name), e.assigned_amount]),
+    );
+
+    const targetEnvs = this.db
+      .prepare(
+        'SELECT id, name, category_key, assigned_amount FROM envelopes WHERE period_id = ? AND is_income = 0',
+      )
+      .all(periodId) as Array<{
+      id: number;
+      name: string;
+      category_key: string;
+      assigned_amount: number;
+    }>;
+
+    const items: CopyPreviousBudgetPreviewItem[] = [];
+    let totalCurrent = 0;
+    let totalProposed = 0;
+    let changedCount = 0;
+
+    for (const env of targetEnvs) {
+      totalCurrent += env.assigned_amount;
+      const key = env.category_key || normalizeNameKey(env.name);
+      const prevAmt = prevMap.get(key);
+      if (prevAmt !== undefined) {
+        const changed = prevAmt !== env.assigned_amount;
+        if (changed) changedCount += 1;
+        totalProposed += prevAmt;
+        items.push({
+          envelope_id: env.id,
+          current_amount: env.assigned_amount,
+          previous_amount: prevAmt,
+          changed,
+        });
+      } else {
+        totalProposed += env.assigned_amount;
+      }
+    }
+
+    return {
+      previous_period: {
+        id: prev.id,
+        name: prev.name,
+        start_date: prev.start_date,
+        end_date: prev.end_date,
+      },
+      items,
+      total_current: totalCurrent,
+      total_proposed: totalProposed,
+      changed_count: changedCount,
+      matched_count: items.length,
+    };
   }
 
   copyPreviousPeriodBudget(periodId: number): { updatedCount: number } {
@@ -682,7 +1011,7 @@ export class BudgetService {
     const transactions = this.db
       .prepare(
         `
-        SELECT id, imported_id, period_id, envelope_id, account_id, account_name, date, payee, notes, amount, actual_category
+        SELECT id, imported_id, period_id, envelope_id, account_id, account_name, date, payee, notes, amount, actual_category, is_manual, transfer_id, transfer_account_id
         FROM transactions
         WHERE period_id = ?
         ORDER BY date DESC, id DESC
@@ -695,10 +1024,11 @@ export class BudgetService {
     let periodInflows = 0;
     const dailyActivity: Record<string, DayActivity> = {};
     for (const tx of transactions) {
-      if (tx.amount > 0) {
+      const isTransfer = tx.transfer_id !== null || tx.transfer_account_id !== null;
+      if (tx.amount > 0 && !isTransfer) {
         periodInflows += tx.amount;
       }
-      if (tx.envelope_id === null) {
+      if (tx.envelope_id === null && !isTransfer) {
         uncategorizedCount += 1;
         uncategorizedNet += tx.amount;
       }
@@ -1003,40 +1333,509 @@ export class BudgetService {
   }
 
   categorizeTransaction(transactionId: string, envelopeId: number | null): Transaction {
-    const tx = this.db
-      .prepare(
-        'SELECT id, imported_id, period_id, envelope_id, account_id, account_name, date, payee, notes, amount, actual_category FROM transactions WHERE id = ?',
-      )
-      .get(transactionId) as Transaction | undefined;
+    return this.updateTransaction(transactionId, {
+      envelope_id: envelopeId,
+      transfer_account_id: null,
+    }).transaction;
+  }
 
+  private resolveEnvelopeIdForPeriodInternal(
+    envelopeId: number | null,
+    targetPeriodId: number | null,
+    allowCrossPeriodNameMatch = false,
+  ): number | null {
+    if (envelopeId === null) return null;
+    if (!Number.isInteger(envelopeId)) {
+      throw new ValidationError('envelope_id must be an integer or null.');
+    }
+    const env = this.db
+      .prepare('SELECT id, period_id, name, category_key FROM envelopes WHERE id = ?')
+      .get(envelopeId) as
+      | { id: number; period_id: number; name: string; category_key: string }
+      | undefined;
+
+    if (!env) {
+      throw new NotFoundError(`Envelope ${envelopeId} not found.`);
+    }
+    if (env.period_id === targetPeriodId) {
+      return env.id;
+    }
+    if (allowCrossPeriodNameMatch && targetPeriodId !== null) {
+      const matched = this.db
+        .prepare(
+          `
+          SELECT id FROM envelopes
+          WHERE period_id = ?
+            AND (category_key = ? OR LOWER(TRIM(name)) = LOWER(TRIM(?)))
+          LIMIT 1
+          `,
+        )
+        .get(targetPeriodId, env.category_key || normalizeNameKey(env.name), env.name) as
+        | { id: number }
+        | undefined;
+      if (matched) return matched.id;
+    }
+    throw new ValidationError("Envelope does not belong to the transaction's period.");
+  }
+
+  createTransaction(input: CreateTransactionInput): {
+    transaction: Transaction;
+    counterpart: Transaction | null;
+  } {
+    const sourceAccount = this.getOpenAccountInternal(input.account_id);
+    const date = assertIsoDate(input.date, 'date');
+    const amount = assertNonZeroCents(input.amount, 'amount');
+    const notes = typeof input.notes === 'string' ? input.notes.trim() : '';
+    const rawTransferAcct =
+      typeof input.transfer_account_id === 'string' && input.transfer_account_id.trim()
+        ? input.transfer_account_id.trim()
+        : null;
+
+    if (rawTransferAcct) {
+      const targetAccount = this.getOpenAccountInternal(rawTransferAcct);
+      if (targetAccount.id === sourceAccount.id) {
+        throw new ValidationError('Transfer destination must be a different account.');
+      }
+
+      const sourcePayee =
+        typeof input.payee === 'string' && input.payee.trim()
+          ? input.payee.trim()
+          : amount < 0
+            ? `Transfer to ${targetAccount.name}`
+            : `Transfer from ${targetAccount.name}`;
+      const targetPayee =
+        amount < 0
+          ? `Transfer from ${sourceAccount.name}`
+          : `Transfer to ${sourceAccount.name}`;
+
+      const tx1Id = `manual-tx-${crypto.randomUUID()}`;
+      const tx2Id = `manual-tx-${crypto.randomUUID()}`;
+
+      this.db.transaction(() => {
+        const periodId = this.ensurePeriodIdForDateInternal(date);
+        const insertStmt = this.db.prepare(
+          `
+          INSERT INTO transactions (
+            id, imported_id, period_id, envelope_id, account_id, account_name,
+            date, payee, notes, amount, actual_category, is_manual, transfer_id, transfer_account_id
+          )
+          VALUES (?, NULL, ?, NULL, ?, ?, ?, ?, ?, ?, NULL, 1, ?, ?)
+          `,
+        );
+
+        insertStmt.run(
+          tx1Id,
+          periodId,
+          sourceAccount.id,
+          sourceAccount.name,
+          date,
+          sourcePayee,
+          notes,
+          amount,
+          tx2Id,
+          targetAccount.id,
+        );
+        insertStmt.run(
+          tx2Id,
+          periodId,
+          targetAccount.id,
+          targetAccount.name,
+          date,
+          targetPayee,
+          notes,
+          -amount,
+          tx1Id,
+          sourceAccount.id,
+        );
+      })();
+
+      return {
+        transaction: this.getTransactionByIdInternal(tx1Id)!,
+        counterpart: this.getTransactionByIdInternal(tx2Id)!,
+      };
+    }
+
+    const payee = assertNonEmptyName(input.payee, 'payee');
+    const txId = `manual-tx-${crypto.randomUUID()}`;
+
+    this.db.transaction(() => {
+      const periodId = this.ensurePeriodIdForDateInternal(date);
+      const envelopeId =
+        input.envelope_id !== undefined && input.envelope_id !== null
+          ? this.resolveEnvelopeIdForPeriodInternal(input.envelope_id, periodId, true)
+          : null;
+
+      this.db
+        .prepare(
+          `
+          INSERT INTO transactions (
+            id, imported_id, period_id, envelope_id, account_id, account_name,
+            date, payee, notes, amount, actual_category, is_manual, transfer_id, transfer_account_id
+          )
+          VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 1, NULL, NULL)
+          `,
+        )
+        .run(txId, periodId, envelopeId, sourceAccount.id, sourceAccount.name, date, payee, notes, amount);
+    })();
+
+    return {
+      transaction: this.getTransactionByIdInternal(txId)!,
+      counterpart: null,
+    };
+  }
+
+  updateTransaction(
+    transactionId: string,
+    input: UpdateTransactionInput,
+  ): { transaction: Transaction; counterpart: Transaction | null } {
+    const tx = this.getTransactionByIdInternal(transactionId);
     if (!tx) {
       throw new NotFoundError(`Transaction "${transactionId}" not found.`);
     }
 
-    if (envelopeId !== null) {
-      if (!Number.isInteger(envelopeId)) {
-        throw new ValidationError('envelope_id must be an integer or null.');
-      }
-      const env = this.db
-        .prepare('SELECT id, period_id FROM envelopes WHERE id = ?')
-        .get(envelopeId) as { id: number; period_id: number } | undefined;
+    const hasManualFieldEdit =
+      input.account_id !== undefined ||
+      input.date !== undefined ||
+      input.payee !== undefined ||
+      input.notes !== undefined ||
+      input.amount !== undefined;
 
-      if (!env) {
-        throw new NotFoundError(`Envelope ${envelopeId} not found.`);
-      }
-      if (tx.period_id !== env.period_id) {
-        throw new ValidationError("Envelope does not belong to the transaction's period.");
+    if (!tx.is_manual && hasManualFieldEdit) {
+      throw new ValidationError(
+        'Synced bank transactions cannot have their account, date, payee, notes, or amount edited.',
+      );
+    }
+
+    const hasTransferKey = 'transfer_account_id' in input;
+    const hasEnvelopeKey = 'envelope_id' in input;
+
+    const requestedTransferAcct =
+      typeof input.transfer_account_id === 'string' && input.transfer_account_id.trim()
+        ? input.transfer_account_id.trim()
+        : null;
+
+    if (requestedTransferAcct && hasEnvelopeKey && input.envelope_id !== null) {
+      throw new ValidationError('A transfer transaction cannot also have a budget category.');
+    }
+
+    const existingOther = tx.transfer_id
+      ? (this.getTransactionByIdInternal(tx.transfer_id) ?? null)
+      : null;
+
+    // If this is a manual mirror of a synced transfer, disallow changing date/amount/account directly so both legs stay in sync
+    if (
+      tx.is_manual &&
+      existingOther &&
+      !existingOther.is_manual &&
+      (input.date !== undefined || input.amount !== undefined || input.account_id !== undefined)
+    ) {
+      const dateDiff = input.date !== undefined && input.date !== tx.date;
+      const amtDiff = input.amount !== undefined && input.amount !== tx.amount;
+      const acctDiff = input.account_id !== undefined && input.account_id !== tx.account_id;
+      if (dateDiff || amtDiff || acctDiff) {
+        throw new ValidationError(
+          'This transfer leg is linked to a synced bank transaction. Delete it to unlink instead of changing its amount, date, or account.',
+        );
       }
     }
 
-    this.db
-      .prepare('UPDATE transactions SET envelope_id = ? WHERE id = ?')
-      .run(envelopeId, transactionId);
+    let finalCounterpartId: string | null = tx.transfer_id;
+
+    this.db.transaction(() => {
+      const nextAccount =
+        input.account_id !== undefined && input.account_id !== tx.account_id
+          ? this.getOpenAccountInternal(input.account_id)
+          : tx.account_id
+            ? this.getOpenAccountInternal(tx.account_id)
+            : null;
+      const nextAccountId = nextAccount?.id ?? tx.account_id;
+      const nextAccountName = nextAccount?.name ?? tx.account_name;
+
+      const nextDate = input.date !== undefined ? assertIsoDate(input.date, 'date') : tx.date;
+      const dateChanged = nextDate !== tx.date;
+      const nextPeriodId =
+        dateChanged || tx.period_id === null
+          ? this.ensurePeriodIdForDateInternal(nextDate)
+          : tx.period_id;
+
+      const nextAmount =
+        input.amount !== undefined ? assertNonZeroCents(input.amount, 'amount') : tx.amount;
+      const nextNotes =
+        input.notes !== undefined
+          ? typeof input.notes === 'string'
+            ? input.notes.trim()
+            : ''
+          : tx.notes;
+      const nextPayee =
+        input.payee !== undefined ? assertNonEmptyName(input.payee, 'payee') : tx.payee;
+
+      // Determine final transfer state
+      const turningIntoTransfer = requestedTransferAcct !== null;
+      const clearingTransfer =
+        (hasTransferKey && requestedTransferAcct === null) ||
+        (!hasTransferKey && hasEnvelopeKey && tx.transfer_id !== null);
+
+      if (turningIntoTransfer) {
+        const targetAccount = this.getOpenAccountInternal(requestedTransferAcct);
+        if (!nextAccountId) {
+          throw new ValidationError('Transaction must belong to an account to make a transfer.');
+        }
+        if (targetAccount.id === nextAccountId) {
+          throw new ValidationError('Transfer destination must be a different account.');
+        }
+
+        const sourceName = nextAccountName || 'Account';
+        const targetPayee =
+          nextAmount < 0 ? `Transfer from ${sourceName}` : `Transfer to ${sourceName}`;
+
+        if (existingOther && existingOther.is_manual) {
+          // Move/update existing manual counterpart to targetAccount
+          this.db
+            .prepare(
+              `
+              UPDATE transactions
+              SET period_id = ?, envelope_id = NULL, account_id = ?, account_name = ?,
+                  date = ?, payee = ?, notes = ?, amount = ?, transfer_id = ?, transfer_account_id = ?
+              WHERE id = ?
+              `,
+            )
+            .run(
+              nextPeriodId,
+              targetAccount.id,
+              targetAccount.name,
+              nextDate,
+              targetPayee,
+              nextNotes,
+              -nextAmount,
+              tx.id,
+              nextAccountId,
+              existingOther.id,
+            );
+          finalCounterpartId = existingOther.id;
+        } else {
+          // If linked to a synced tx previously, unlink it first (never delete a synced tx)
+          if (existingOther && !existingOther.is_manual) {
+            this.db
+              .prepare(
+                'UPDATE transactions SET transfer_id = NULL, transfer_account_id = NULL WHERE id = ?',
+              )
+              .run(existingOther.id);
+          }
+
+          const newCounterpartId = `manual-tx-${crypto.randomUUID()}`;
+          this.db
+            .prepare(
+              `
+              INSERT INTO transactions (
+                id, imported_id, period_id, envelope_id, account_id, account_name,
+                date, payee, notes, amount, actual_category, is_manual, transfer_id, transfer_account_id
+              )
+              VALUES (?, NULL, ?, NULL, ?, ?, ?, ?, ?, ?, NULL, 1, ?, ?)
+              `,
+            )
+            .run(
+              newCounterpartId,
+              nextPeriodId,
+              targetAccount.id,
+              targetAccount.name,
+              nextDate,
+              targetPayee,
+              nextNotes,
+              -nextAmount,
+              tx.id,
+              nextAccountId,
+            );
+          finalCounterpartId = newCounterpartId;
+        }
+
+        this.db
+          .prepare(
+            `
+            UPDATE transactions
+            SET period_id = ?, envelope_id = NULL, account_id = ?, account_name = ?,
+                date = ?, payee = ?, notes = ?, amount = ?, transfer_id = ?, transfer_account_id = ?
+            WHERE id = ?
+            `,
+          )
+          .run(
+            nextPeriodId,
+            nextAccountId,
+            nextAccountName,
+            nextDate,
+            nextPayee,
+            nextNotes,
+            nextAmount,
+            finalCounterpartId,
+            targetAccount.id,
+            tx.id,
+          );
+        return;
+      }
+
+      if (clearingTransfer) {
+        if (existingOther) {
+          if (existingOther.is_manual) {
+            this.db.prepare('DELETE FROM transactions WHERE id = ?').run(existingOther.id);
+          } else {
+            this.db
+              .prepare(
+                'UPDATE transactions SET transfer_id = NULL, transfer_account_id = NULL WHERE id = ?',
+              )
+              .run(existingOther.id);
+          }
+        }
+        finalCounterpartId = null;
+
+        const nextEnvelopeId = hasEnvelopeKey
+          ? this.resolveEnvelopeIdForPeriodInternal(input.envelope_id ?? null, nextPeriodId, dateChanged)
+          : null;
+
+        this.db
+          .prepare(
+            `
+            UPDATE transactions
+            SET period_id = ?, envelope_id = ?, account_id = ?, account_name = ?,
+                date = ?, payee = ?, notes = ?, amount = ?, transfer_id = NULL, transfer_account_id = NULL
+            WHERE id = ?
+            `,
+          )
+          .run(
+            nextPeriodId,
+            nextEnvelopeId,
+            nextAccountId,
+            nextAccountName,
+            nextDate,
+            nextPayee,
+            nextNotes,
+            nextAmount,
+            tx.id,
+          );
+        return;
+      }
+
+      // Neither setting nor clearing transfer
+      if (tx.transfer_id && existingOther) {
+        // Updating manual fields on an existing transfer
+        if (existingOther.is_manual) {
+          if (nextAccountId === existingOther.account_id) {
+            throw new ValidationError('Transfer source and destination must be different accounts.');
+          }
+          const sourceName = nextAccountName || 'Account';
+          const targetPayee =
+            nextAmount < 0 ? `Transfer from ${sourceName}` : `Transfer to ${sourceName}`;
+          this.db
+            .prepare(
+              `
+              UPDATE transactions
+              SET period_id = ?, date = ?, payee = ?, notes = ?, amount = ?, transfer_account_id = ?
+              WHERE id = ?
+              `,
+            )
+            .run(nextPeriodId, nextDate, targetPayee, nextNotes, -nextAmount, nextAccountId, existingOther.id);
+        }
+
+        this.db
+          .prepare(
+            `
+            UPDATE transactions
+            SET period_id = ?, envelope_id = NULL, account_id = ?, account_name = ?,
+                date = ?, payee = ?, notes = ?, amount = ?
+            WHERE id = ?
+            `,
+          )
+          .run(
+            nextPeriodId,
+            nextAccountId,
+            nextAccountName,
+            nextDate,
+            nextPayee,
+            nextNotes,
+            nextAmount,
+            tx.id,
+          );
+        return;
+      }
+
+      // Standard non-transfer update
+      let nextEnvelopeId: number | null;
+      if (hasEnvelopeKey) {
+        nextEnvelopeId = this.resolveEnvelopeIdForPeriodInternal(
+          input.envelope_id ?? null,
+          nextPeriodId,
+          dateChanged,
+        );
+      } else if (dateChanged && tx.envelope_id !== null) {
+        try {
+          nextEnvelopeId = this.resolveEnvelopeIdForPeriodInternal(tx.envelope_id, nextPeriodId, true);
+        } catch {
+          nextEnvelopeId = null;
+        }
+      } else {
+        nextEnvelopeId = tx.envelope_id;
+      }
+
+      this.db
+        .prepare(
+          `
+          UPDATE transactions
+          SET period_id = ?, envelope_id = ?, account_id = ?, account_name = ?,
+              date = ?, payee = ?, notes = ?, amount = ?
+          WHERE id = ?
+          `,
+        )
+        .run(
+          nextPeriodId,
+          nextEnvelopeId,
+          nextAccountId,
+          nextAccountName,
+          nextDate,
+          nextPayee,
+          nextNotes,
+          nextAmount,
+          tx.id,
+        );
+    })();
 
     return {
-      ...tx,
-      envelope_id: envelopeId,
+      transaction: this.getTransactionByIdInternal(tx.id)!,
+      counterpart: finalCounterpartId ? (this.getTransactionByIdInternal(finalCounterpartId) ?? null) : null,
     };
+  }
+
+  deleteTransaction(transactionId: string): { deletedIds: string[]; unlinkedId: string | null } {
+    const tx = this.getTransactionByIdInternal(transactionId);
+    if (!tx) {
+      throw new NotFoundError(`Transaction "${transactionId}" not found.`);
+    }
+    if (!tx.is_manual) {
+      throw new ValidationError('Synced bank transactions cannot be deleted.');
+    }
+
+    const deletedIds: string[] = [tx.id];
+    let unlinkedId: string | null = null;
+
+    this.db.transaction(() => {
+      if (tx.transfer_id) {
+        const other = this.getTransactionByIdInternal(tx.transfer_id);
+        if (other && other.id !== tx.id) {
+          if (other.is_manual) {
+            this.db.prepare('DELETE FROM transactions WHERE id = ?').run(other.id);
+            deletedIds.push(other.id);
+          } else {
+            this.db
+              .prepare(
+                'UPDATE transactions SET transfer_id = NULL, transfer_account_id = NULL WHERE id = ?',
+              )
+              .run(other.id);
+            unlinkedId = other.id;
+          }
+        }
+      }
+
+      this.db.prepare('DELETE FROM transactions WHERE id = ?').run(tx.id);
+    })();
+
+    return { deletedIds, unlinkedId };
   }
 
   getSyncDateRange(): { startDate: string; endDate: string } {
@@ -1058,12 +1857,12 @@ export class BudgetService {
     syncedAccounts?: ActualAccountSummary[],
   ): ImportFromActualResult {
     return this.db.transaction(() => {
-      // 0. Refresh synced accounts
+      // 0. Refresh synced accounts (preserves manual accounts)
       if (syncedAccounts && syncedAccounts.length > 0) {
         const upsertAcct = this.db.prepare(
           `
-          INSERT INTO accounts (id, name, offbudget, closed, sort_order)
-          VALUES (?, ?, ?, ?, ?)
+          INSERT INTO accounts (id, name, offbudget, closed, sort_order, is_manual)
+          VALUES (?, ?, ?, ?, ?, 0)
           ON CONFLICT(id) DO UPDATE SET
             name = excluded.name,
             offbudget = excluded.offbudget,
@@ -1392,7 +2191,11 @@ export class BudgetService {
         `
         SELECT id, actual_category
         FROM transactions
-        WHERE period_id = ? AND envelope_id IS NULL AND actual_category IS NOT NULL
+        WHERE period_id = ?
+          AND envelope_id IS NULL
+          AND actual_category IS NOT NULL
+          AND transfer_id IS NULL
+          AND transfer_account_id IS NULL
         `,
       )
       .all(periodId) as Array<{ id: string; actual_category: string }>;

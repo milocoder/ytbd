@@ -1,7 +1,7 @@
 import Database from 'better-sqlite3';
 
 // Increment whenever adding schema migrations; keep openDatabase() backward-compatible with all prior versions.
-export const SCHEMA_VERSION = 1;
+export const SCHEMA_VERSION = 2;
 
 export interface Period {
   id: number;
@@ -24,7 +24,7 @@ export interface Envelope {
 }
 
 export interface Transaction {
-  id: string; // Actual Budget transaction ID
+  id: string; // Actual Budget transaction ID or manual-tx-<uuid>
   imported_id: string | null;
   period_id: number | null;
   envelope_id: number | null;
@@ -35,6 +35,9 @@ export interface Transaction {
   notes: string;
   amount: number; // integer cents
   actual_category: string | null;
+  is_manual: number; // 0 = synced from Actual, 1 = created manually in YTBD
+  transfer_id: string | null; // counterpart transaction id when this is an account transfer
+  transfer_account_id: string | null; // counterpart account id when this is an account transfer
 }
 
 export interface AccountRecord {
@@ -43,6 +46,7 @@ export interface AccountRecord {
   offbudget: number;
   closed: number;
   sort_order: number;
+  is_manual: number;
 }
 
 export interface CachedActualCategory {
@@ -94,6 +98,9 @@ export function openDatabase(dbPath: string): Database.Database {
       notes TEXT NOT NULL DEFAULT '',
       amount INTEGER NOT NULL,
       actual_category TEXT,
+      is_manual INTEGER NOT NULL DEFAULT 0,
+      transfer_id TEXT,
+      transfer_account_id TEXT,
       FOREIGN KEY (period_id) REFERENCES periods(id) ON DELETE SET NULL,
       FOREIGN KEY (envelope_id) REFERENCES envelopes(id) ON DELETE SET NULL
     );
@@ -103,7 +110,8 @@ export function openDatabase(dbPath: string): Database.Database {
       name TEXT NOT NULL,
       offbudget INTEGER NOT NULL DEFAULT 0,
       closed INTEGER NOT NULL DEFAULT 0,
-      sort_order INTEGER NOT NULL DEFAULT 0
+      sort_order INTEGER NOT NULL DEFAULT 0,
+      is_manual INTEGER NOT NULL DEFAULT 0
     );
 
     CREATE TABLE IF NOT EXISTS actual_categories (
@@ -142,6 +150,21 @@ export function openDatabase(dbPath: string): Database.Database {
   }
   if (!txColumns.some((c) => c.name === 'account_name')) {
     db.exec('ALTER TABLE transactions ADD COLUMN account_name TEXT');
+  }
+  if (!txColumns.some((c) => c.name === 'is_manual')) {
+    db.exec('ALTER TABLE transactions ADD COLUMN is_manual INTEGER NOT NULL DEFAULT 0');
+  }
+  if (!txColumns.some((c) => c.name === 'transfer_id')) {
+    db.exec('ALTER TABLE transactions ADD COLUMN transfer_id TEXT');
+  }
+  if (!txColumns.some((c) => c.name === 'transfer_account_id')) {
+    db.exec('ALTER TABLE transactions ADD COLUMN transfer_account_id TEXT');
+  }
+  db.exec('CREATE INDEX IF NOT EXISTS idx_transactions_transfer_id ON transactions(transfer_id)');
+
+  const acctColumns = db.pragma('table_info(accounts)') as Array<{ name: string }>;
+  if (!acctColumns.some((c) => c.name === 'is_manual')) {
+    db.exec('ALTER TABLE accounts ADD COLUMN is_manual INTEGER NOT NULL DEFAULT 0');
   }
 
   const envColumns = db.pragma('table_info(envelopes)') as Array<{ name: string }>;
